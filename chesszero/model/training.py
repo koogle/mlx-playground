@@ -10,6 +10,11 @@ from model.self_play import (
     create_batches,
     generate_games,
 )
+from model.batched_self_play import (
+    evaluate_vs_random_batched,
+    generate_games_batched,
+)
+from model.replay_buffer import ReplayBuffer
 from config.model_config import ModelConfig
 from pathlib import Path
 import time
@@ -76,6 +81,15 @@ class Trainer:
             self.optimizer = optim.Adam(learning_rate=config.learning_rate)
 
         self._loss_and_grad = nn.value_and_grad(self.model, self._loss_fn)
+        self.replay_buffer: Optional[ReplayBuffer] = (
+            ReplayBuffer(
+                max_positions=self.config.replay_buffer_size,
+                policy_output_dim=self.config.policy_output_dim,
+                decisive_fraction=self.config.decisive_fraction,
+            )
+            if self.config.replay_buffer_size > 0
+            else None
+        )
 
     def train(self, n_epochs: Optional[int] = None, n_workers: int = 8):
         """Main training loop with parallel game generation"""
@@ -86,21 +100,70 @@ class Trainer:
             for epoch in range(self.start_epoch, n_epochs):
                 epoch_start_time = time.time()
                 self.logger.info(f"Epoch {epoch + 1}/{n_epochs}")
-                self.logger.info(f"Generating games using {n_workers} workers...")
                 self.model.eval()
                 self._release_unused_device_cache()
 
-                games = generate_games(self.model, self.config, n_workers)
+                if self.config.use_batched_self_play:
+                    self.logger.info(
+                        "Generating %d games via batched GPU MCTS (parallel=%d, sims=%d)...",
+                        self.config.n_games_per_iteration,
+                        self.config.parallel_games,
+                        self.config.n_simulations,
+                    )
+                    compact_games, _ = generate_games_batched(
+                        self.model,
+                        self.config,
+                        n_games=self.config.n_games_per_iteration,
+                        parallel_games=self.config.parallel_games,
+                        max_moves=self.config.max_game_moves,
+                    )
+                    if self.replay_buffer is None:
+                        self.replay_buffer = ReplayBuffer(
+                            max_positions=max(
+                                self.config.replay_buffer_size,
+                                sum(g.n_moves for g in compact_games) or 1,
+                            ),
+                            policy_output_dim=self.config.policy_output_dim,
+                        )
+                    added = self.replay_buffer.add_games(compact_games)
+                    del compact_games
+                    gc.collect()
+                    pos_c, zero_c, neg_c = self.replay_buffer.value_stats()
+                    self.logger.info(
+                        "Replay buffer: +%d -> %d positions (val +1/0/-1: %d/%d/%d)",
+                        added,
+                        len(self.replay_buffer),
+                        pos_c,
+                        zero_c,
+                        neg_c,
+                    )
+                    n_steps = self.config.train_steps_per_iteration or max(
+                        1, (added + self.config.batch_size - 1) // self.config.batch_size
+                    )
+                    self.logger.info(
+                        "Training %d mini-batch steps (batch_size=%d) in epoch %d...",
+                        n_steps,
+                        self.config.batch_size,
+                        epoch + 1,
+                    )
+                    (avg_loss, avg_policy_loss, avg_value_loss, avg_l2_loss) = (
+                        self.train_mini_batches(n_steps, self.config.batch_size)
+                    )
+                else:
+                    self.logger.info(f"Generating games using {n_workers} workers...")
+                    games = generate_games(self.model, self.config, n_workers)
 
-                batches = list(create_batches(games, self.config.batch_size))
+                    batches = list(create_batches(games, self.config.batch_size))
 
-                del games
-                gc.collect()
+                    del games
+                    gc.collect()
 
-                self.logger.info(f"Training on game data in epoch {epoch + 1}...")
-                (avg_loss, avg_policy_loss, avg_value_loss, avg_l2_loss) = (
-                    self.train_on_batches(tqdm(batches, desc="Accumulating gradients"))
-                )
+                    self.logger.info(f"Training on game data in epoch {epoch + 1}...")
+                    (avg_loss, avg_policy_loss, avg_value_loss, avg_l2_loss) = (
+                        self.train_on_batches(
+                            tqdm(batches, desc="Accumulating gradients")
+                        )
+                    )
 
                 epoch_time = time.time() - epoch_start_time
 
@@ -112,6 +175,27 @@ class Trainer:
 
                 if (epoch + 1) % self.config.eval_interval_epochs == 0:
                     self.logger.info("\n=== Running Evaluation ===")
+                    if not self.config.use_gating:
+                        if self.config.eval_vs_random_games > 0:
+                            rand_stats = evaluate_vs_random_batched(
+                                self.model,
+                                self.config,
+                                n_games=self.config.eval_vs_random_games,
+                                n_simulations=self.config.eval_vs_random_sims,
+                                max_moves=self.config.max_game_moves or 200,
+                            )
+                            self.logger.info(
+                                "Eval vs Random: W/D/L=%d/%d/%d (win=%.1f%%, score=%.1f%%, avg_moves=%.1f)",
+                                rand_stats["wins"],
+                                rand_stats["draws"],
+                                rand_stats["losses"],
+                                rand_stats["win_rate"] * 100.0,
+                                rand_stats["score"] * 100.0,
+                                rand_stats["avg_moves"],
+                            )
+                        self._accept_current_model(0.0)
+                        self._save_checkpoint(epoch + 1)
+                        continue
 
                     try:
                         result = self.evaluate_against_best(max_workers=n_workers)
@@ -260,6 +344,24 @@ class Trainer:
     def train_on_batch(self, batch):
         """Compatibility wrapper for an update containing one microbatch."""
         return self.train_on_batches((batch,))
+
+    def train_mini_batches(
+        self, n_steps: int, batch_size: int
+    ) -> Tuple[float, float, float, float]:
+        """Run n_steps shuffled mini-batch optimizer updates from self.replay_buffer."""
+        if self.replay_buffer is None or len(self.replay_buffer) == 0:
+            return 0.0, 0.0, 0.0, 0.0
+
+        self.model.train()
+        loss_totals = mx.zeros(4)
+        for _ in range(n_steps):
+            batch = self.replay_buffer.sample_batch(batch_size)
+            (loss, components), grads = self._loss_and_grad(*batch)
+            self.optimizer.update(self.model, grads)
+            loss_totals = loss_totals + mx.stack([loss, *components])
+            mx.eval(self.model.parameters(), self.optimizer.state, loss_totals)
+
+        return tuple((loss_totals / n_steps).tolist())
 
     def _get_memory_usage(self):
         """Get current memory usage information"""

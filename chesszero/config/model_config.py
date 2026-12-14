@@ -39,3 +39,14 @@ class ModelConfig:
 
     # Logging
     eval_interval_epochs: int = 5  # Run evaluation every 5 epochs
+
+    # Batched self-play & AlphaZero-style continuous training
+    use_batched_self_play: bool = False
+    parallel_games: int = 64
+    max_game_moves: int = 0  # 0 = standard chess draw rules only
+    replay_buffer_size: int = 0  # 0 = legacy single-generation mode
+    decisive_fraction: float = 0.0  # 0.0 = uniform; e.g. 0.5 = 50% decisive / 50% draws
+    train_steps_per_iteration: int = 0  # 0 = legacy 1-step gradient accumulation
+    use_gating: bool = True  # False = continuous AlphaZero updates (no revert)
+    eval_vs_random_games: int = 20
+    eval_vs_random_sims: int = 64

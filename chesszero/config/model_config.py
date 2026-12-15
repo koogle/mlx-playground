@@ -47,6 +47,5 @@ class ModelConfig:
     replay_buffer_size: int = 0  # 0 = legacy single-generation mode
     decisive_fraction: float = 0.0  # 0.0 = uniform; e.g. 0.5 = 50% decisive / 50% draws
     train_steps_per_iteration: int = 0  # 0 = legacy 1-step gradient accumulation
-    use_gating: bool = True  # False = continuous AlphaZero updates (no revert)
     eval_vs_random_games: int = 20
     eval_vs_random_sims: int = 64

@@ -71,11 +71,6 @@ def main():
         default=0,
         help="Mini-batch Adam steps per iteration in batched mode (0 = auto)",
     )
-    parser.add_argument(
-        "--no-gating",
-        action="store_true",
-        help="Disable evaluation revert gate (AlphaZero-style continuous training)",
-    )
     parser.add_argument("--blocks", type=int, help="Residual blocks (default: 19)")
     parser.add_argument("--filters", type=int, help="Conv filters (default: 256)")
     parser.add_argument("--simulations", type=int, help="MCTS simulations per move")
@@ -111,8 +106,6 @@ def main():
         config.c_puct = 3.0  # Effective c_puct=1.5 with Node.select_child's 0.5 factor
     if args.replay_buffer_size > 0:
         config.replay_buffer_size = args.replay_buffer_size
-    if args.no_gating:
-        config.use_gating = False
     if args.blocks is not None:
         config.n_residual_blocks = args.blocks
     if args.filters is not None:

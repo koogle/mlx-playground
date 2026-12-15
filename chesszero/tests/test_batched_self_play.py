@@ -32,7 +32,6 @@ class TestBatchedSelfPlayAndReplay(unittest.TestCase):
             max_game_moves=12,
             replay_buffer_size=500,
             train_steps_per_iteration=4,
-            use_gating=False,
             eval_interval_epochs=1,
             eval_vs_random_games=2,
             eval_vs_random_sims=4,

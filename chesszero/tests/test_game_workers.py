@@ -12,7 +12,6 @@ from config.model_config import ModelConfig
 from model.game_workers import run_game_workers
 from model.mcts import MCTS, Node
 from model.self_play import generate_games
-from model.training import IncompleteEvaluationError, Trainer
 
 
 def worker_probe(kind, sender, max_workers):
@@ -54,17 +53,6 @@ class TestGameWorkers(unittest.TestCase):
         results, failures = run_game_workers(worker_probe, jobs, max_workers=2)
         self.assertEqual(results, ["first", "last"])
         self.assertEqual(failures, 3)
-
-    def test_evaluation_target_is_picklable_and_failed_matches_are_not_scored(self):
-        with tempfile.TemporaryDirectory() as directory:
-            trainer = Trainer(ModelConfig(n_residual_blocks=0, n_filters=2), directory)
-            ForkingPickler.dumps(trainer.play_evaluation_game_worker)
-            trainer._accept_current_model()
-            with patch(
-                "model.training.run_game_workers", return_value=([{"result": 1}], 1)
-            ):
-                with self.assertRaises(IncompleteEvaluationError):
-                    trainer.evaluate_against_best(n_games=2)
 
     def test_all_failed_self_play_cannot_produce_an_update(self):
         with patch("model.self_play.run_game_workers", return_value=([], 2)):

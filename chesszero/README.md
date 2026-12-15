@@ -121,7 +121,7 @@ python chess_engine/main.py --mode auto
 ### Running Batched Self-Play (Local Mac/Linux or Modal CUDA)
 ```bash
 # Local batched GPU MCTS with balanced replay buffer & continuous training
-python chesszero/train.py --batched --parallel-games 64 --no-gating \
+python chesszero/train.py --batched --parallel-games 64 \
   --blocks 8 --filters 128 --simulations 64 --replay-buffer-size 150000
 
 # Distributed pure self-play on Modal (CPU coordinator + 16 T4 workers + short L4 train steps)
@@ -135,7 +135,7 @@ modal run chesszero/modal_eval_elo.py --run-name pure_selfplay_t4_v2 --epoch 60
 
 ### What Fixed Pure Self-Play Training Progression
 1. **Sliding replay buffer + multiple shuffled mini-batch updates (`model/replay_buffer.py`):** Replaced 1 averaged Adam step per epoch (which discarded all games immediately) with a 200k-position sliding replay buffer and 150 shuffled mini-batch Adam steps (`batch_size=512`) per epoch.
-2. **Removed the revert-on-draw evaluation gate:** Early chess self-play produces many draws; scoring `wins / total > 0.55` with draws = 0 caused the trainer to revert weights every 5 epochs. Switching to continuous AlphaZero-style updates (`use_gating=False`) eliminated regressions.
+2. **Removed the revert-on-draw evaluation gate:** Early chess self-play produces many draws; scoring `wins / total > 0.55` with draws = 0 caused the trainer to revert weights every 5 epochs. Removing gating entirely in favor of continuous AlphaZero-style updates eliminated regressions and simplified checkpoints.
 3. **Balanced decisive vs. draw sampling (`decisive_fraction=0.5`):** With uniform sampling, ~85% draws drowned out the value head (predicting `≈ 0` everywhere) and evicted older checkmates. Splitting the replay buffer into separate decisive (`z = ±1`) and draw (`z = 0`) pools and sampling 50/50 per mini-batch kept the value signal strong without using any chess engine.
 4. **Higher move cap (`max_moves=300`) + deeper search (`64` sims):** Prevented winning positions from being artificially cut off as draws at ply 150 (capped draws fell from ~75% down to ~5% by Epoch 60).
 5. **Better exploration & right-sized network:** Effective `c_puct = 1.5` (`c_puct = 3.0` with `Node.select_child`'s 0.5 factor) and an `8×128` ResNet for faster iteration.

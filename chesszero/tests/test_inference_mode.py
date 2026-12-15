@@ -95,20 +95,6 @@ class TestInferenceMode(unittest.TestCase):
         self.assertIsNotNone(connection.send.call_args.args[0])
         self.assertFalse(model.training)
 
-    def test_evaluation_worker_sets_both_models_to_eval(self):
-        model, best_model, connection = ModeModel(), ModeModel(), Mock()
-        with (
-            patch("model.training.ChessGame", return_value=self.worker_game()),
-            patch("model.training.MCTS", side_effect=self.checking_search),
-            patch("model.training.tqdm"),
-        ):
-            Trainer.play_evaluation_game_worker(
-                model, best_model, ModelConfig(), 0, 0, connection, 1
-            )
-        self.assertIsNotNone(connection.send.call_args.args[0])
-        self.assertFalse(model.training)
-        self.assertFalse(best_model.training)
-
     def test_fresh_network_has_unit_batchnorm_running_variance(self):
         from model.network import ChessNet
         from mlx.utils import tree_flatten

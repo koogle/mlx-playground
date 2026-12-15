@@ -304,7 +304,6 @@ def train_coordinator(
         replay_buffer_size=replay_buffer_size,
         decisive_fraction=decisive_fraction,
         train_steps_per_iteration=train_steps,
-        use_gating=False,
         eval_interval_epochs=eval_interval,
         eval_vs_random_games=eval_vs_random_games,
         eval_vs_random_sims=eval_vs_random_sims,
@@ -471,8 +470,6 @@ def train_coordinator(
                 ckpt_dir,
                 epoch + 1,
                 optimizer_state=opt_state,
-                best_model=model,
-                best_optimizer_state=opt_state,
                 completed_epochs=epoch + 1,
             )
             volume.commit()

@@ -3,6 +3,7 @@ import mlx.nn as nn
 from config.model_config import ModelConfig
 from typing import Tuple, Optional
 from mlx.utils import tree_map_with_path, tree_flatten, tree_unflatten
+from dataclasses import fields
 import json
 import os
 import uuid
@@ -193,9 +194,6 @@ class ChessNet(nn.Module):
         epoch: int,
         optimizer_state: Optional[dict] = None,
         interrupted: bool = False,
-        best_model_win_rate: Optional[float] = None,
-        best_model: Optional["ChessNet"] = None,
-        best_optimizer_state: Optional[dict] = None,
         completed_epochs: Optional[int] = None,
     ) -> None:
         """Publish a complete checkpoint manifest after all tensor files are saved."""
@@ -227,14 +225,7 @@ class ChessNet(nn.Module):
             "interrupted": interrupted,
             "model_file": save_model(self, "model"),
             "optimizer_file": save_optimizer(optimizer_state, "optimizer"),
-            "best_model_file": save_model(best_model, "best")
-            if best_model is not None
-            else None,
-            "best_optimizer_file": save_optimizer(
-                best_optimizer_state, "best_optimizer"
-            ),
             "config": vars(self.config),
-            "best_model_win_rate": best_model_win_rate,
         }
         # Unique tensor filenames keep an older manifest valid if saving fails.
         temporary = checkpoint_dir / f"state_{token}.json.tmp"
@@ -246,12 +237,14 @@ class ChessNet(nn.Module):
     def load_checkpoint(
         cls, checkpoint_dir: str | Path, epoch: int, interrupted: bool = False
     ) -> Tuple["ChessNet", dict]:
-        """Load the current checkpoint format with full model/Adam state."""
+        """Load a checkpoint with full model and Adam state."""
         directory = Path(checkpoint_dir)
         label = f"{'interrupted_' if interrupted else ''}epoch_{epoch}"
         with (directory / f"state_{label}.json").open() as handle:
             state = json.load(handle)
-        config = ModelConfig(**state["config"])
+        valid_fields = {f.name for f in fields(ModelConfig)}
+        config_data = {k: v for k, v in state["config"].items() if k in valid_fields}
+        config = ModelConfig(**config_data)
         model = cls(config)
         model.load_weights(str(directory / state["model_file"]))
 
@@ -262,11 +255,5 @@ class ChessNet(nn.Module):
                 else None
             )
 
-        state["optimizer_state"] = load_optimizer(state["optimizer_file"])
-        state["best_optimizer_state"] = load_optimizer(state["best_optimizer_file"])
-        state["best_model"] = None
-        if state["best_model_file"]:
-            best = cls(config)
-            best.load_weights(str(directory / state["best_model_file"]))
-            state["best_model"] = best
+        state["optimizer_state"] = load_optimizer(state.get("optimizer_file"))
         return model, state

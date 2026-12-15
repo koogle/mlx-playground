@@ -1,0 +1,21 @@
+[package]
+name = "chesszero_rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "chesszero_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+shakmaty = "0.27"
+rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4"
+rustc-hash = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

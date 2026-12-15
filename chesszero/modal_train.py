@@ -39,9 +39,27 @@ gpu_image = (
         "tqdm>=4.67.1",
         "psutil>=6.1.1",
     )
-    .pip_install("python-chess>=1.999")
     .env({"LD_LIBRARY_PATH": ""})
-    .add_local_dir(str(CHESSZERO_LOCAL_DIR), remote_path="/root/chesszero")
+    .apt_install("curl", "build-essential")
+    .run_commands(
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable",
+        "python -m pip install maturin>=1.7",
+    )
+    .env({"PATH": "/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
+    .add_local_dir(
+        str(CHESSZERO_LOCAL_DIR / "rust_mcts"),
+        remote_path="/root/rust_mcts",
+        copy=True,
+        ignore=["target", ".git"],
+    )
+    .run_commands(
+        "cd /root/rust_mcts && maturin build --release && python -m pip install --force-reinstall target/wheels/*.whl"
+    )
+    .add_local_dir(
+        str(CHESSZERO_LOCAL_DIR),
+        remote_path="/root/chesszero",
+        ignore=["rust_mcts/target", "__pycache__", "*.pyc"],
+    )
 )
 
 cpu_image = (
@@ -52,9 +70,12 @@ cpu_image = (
         "cachetools>=6.2.0",
         "tqdm>=4.67.1",
         "psutil>=6.1.1",
-        "python-chess>=1.999",
     )
-    .add_local_dir(str(CHESSZERO_LOCAL_DIR), remote_path="/root/chesszero")
+    .add_local_dir(
+        str(CHESSZERO_LOCAL_DIR),
+        remote_path="/root/chesszero",
+        ignore=["rust_mcts/target", "__pycache__", "*.pyc"],
+    )
 )
 
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)

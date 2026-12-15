@@ -134,29 +134,30 @@ class TestBatchedSelfPlayAndReplay(unittest.TestCase):
         self.assertEqual(res["wins"] + res["draws"] + res["losses"], 4)
         self.assertGreater(res["avg_moves"], 2.0)
 
-    def test_fast_board_matches_bitboard_state_and_moves(self):
+    def test_rust_board_matches_bitboard_state_and_moves(self):
         import random
+        import chesszero_rs
         from chess_engine.bitboard import BitBoard
-        from model.fast_board import FastBoard
 
         rng = random.Random(7)
-        b1, b2 = BitBoard(), FastBoard()
+        b1, b2 = BitBoard(), chesszero_rs.RustBoard()
         for _ in range(40):
-            np.testing.assert_array_equal(b1.state, b2.state)
+            np.testing.assert_array_equal(b1.state, b2.state())
             m1 = {
                 (s, t)
                 for s, _ in b1.get_all_pieces(b1.get_current_turn())
                 for t in b1.get_valid_moves(s)
             }
-            m2 = set(b2.get_all_valid_moves_list())
+            m2 = set(b2.legal_moves())
             self.assertEqual(m1, m2)
             self.assertEqual(b1.is_game_over(), b2.is_game_over())
             if b1.is_game_over():
-                self.assertEqual(b1.get_game_result(0), b2.get_game_result(0))
+                self.assertEqual(b1.get_game_result(0), b2.game_result(0))
                 break
-            mv = rng.choice(sorted(m2))
-            self.assertTrue(b1.make_move(*mv))
-            self.assertTrue(b2.make_move(*mv))
+            s, t = rng.choice(sorted(m2))
+            self.assertTrue(b1.make_move(s, t))
+            promo = t[2] if len(t) == 3 else None
+            self.assertTrue(b2.make_move(s[0], s[1], t[0], t[1], promo))
 
 
 if __name__ == "__main__":

@@ -128,7 +128,7 @@ def _load_optimizer_state_bytes(opt_bytes: Optional[bytes]) -> Optional[dict]:
         return tree_unflatten(list(mx.load(str(path)).items()))
 
 
-@app.function(image=gpu_image, gpu="T4", cpu=4.0, timeout=3600)
+@app.function(image=gpu_image, gpu="L4", cpu=4.0, timeout=3600)
 def run_self_play_worker(
     worker_id: int,
     config_dict: dict,
@@ -167,7 +167,7 @@ def run_self_play_worker(
     return games, stats
 
 
-@app.function(image=gpu_image, gpu="T4", cpu=4.0, timeout=1800)
+@app.function(image=gpu_image, gpu="L4", cpu=4.0, timeout=1800)
 def eval_vs_random_gpu(
     config_dict: dict,
     weights_bytes: bytes,
@@ -276,8 +276,8 @@ def train_step_gpu(
 def train_coordinator(
     epochs: int = 10,
     self_play_workers: int = 4,
-    games_per_worker: int = 128,
-    parallel_games: int = 128,
+    games_per_worker: int = 256,
+    parallel_games: int = 256,
     simulations: int = 64,
     blocks: int = 8,
     filters: int = 128,
@@ -350,7 +350,7 @@ def train_coordinator(
 
     logger.info("=== CPU Coordinator Started (run=%s) ===", run_name)
     logger.info(
-        "Config: %dx%d ResNet | %d T4 workers x %d games (%d/epoch) | sims=%d | max_moves=%d | decisive_frac=%.2f",
+        "Config: %dx%d ResNet | %d L4 workers x %d games (%d/epoch) | sims=%d | max_moves=%d | decisive_frac=%.2f",
         blocks,
         filters,
         self_play_workers,
@@ -383,7 +383,7 @@ def train_coordinator(
     for epoch in range(start_epoch, epochs):
         iter_start = time.time()
         logger.info(
-            "=== Epoch %d/%d: launching %d T4 workers x %d games (%d total, sims=%d, max_moves=%d) ===",
+            "=== Epoch %d/%d: launching %d L4 workers x %d games (%d total, sims=%d, max_moves=%d) ===",
             epoch + 1,
             epochs,
             self_play_workers,
@@ -509,8 +509,8 @@ def train_coordinator(
 def main(
     epochs: int = 10,
     self_play_workers: int = 4,
-    games_per_worker: int = 128,
-    parallel_games: int = 128,
+    games_per_worker: int = 256,
+    parallel_games: int = 256,
     simulations: int = 64,
     blocks: int = 8,
     filters: int = 128,

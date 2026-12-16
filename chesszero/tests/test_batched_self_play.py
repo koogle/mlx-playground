@@ -134,6 +134,19 @@ class TestBatchedSelfPlayAndReplay(unittest.TestCase):
         self.assertEqual(res["wins"] + res["draws"] + res["losses"], 4)
         self.assertGreater(res["avg_moves"], 2.0)
 
+    def test_folded_chessnet_matches_eval_chessnet(self):
+        from model.batched_self_play import _FoldedChessNet
+
+        model = ChessNet(self.config)
+        model.eval()
+        folded = _FoldedChessNet(model, mx.float32)
+        x = mx.array(np.random.randn(4, 19, 8, 8).astype(np.float32) * 0.2)
+        p1, v1 = model.forward_logits(x)
+        p2, v2 = folded.forward_logits(x)
+        mx.eval(p1, v1, p2, v2)
+        np.testing.assert_allclose(np.array(p1), np.array(p2), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(np.array(v1), np.array(v2), atol=1e-4, rtol=1e-4)
+
     def test_rust_board_matches_bitboard_state_and_moves(self):
         import random
         import chesszero_rs

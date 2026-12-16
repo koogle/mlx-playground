@@ -5,7 +5,10 @@
 //! expansion, backup, and tree reuse in Rust — calling Python/MLX only for batched GPU
 //! forward passes.
 
-use numpy::{PyArray1, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rand::rngs::SmallRng;
@@ -446,6 +449,70 @@ impl ActiveGame {
         node.is_expanded = true;
     }
 
+    fn expand_from_gathered(
+        &mut self,
+        node_idx: u32,
+        legal_moves: &[(Move, u16)],
+        gathered_probs: &[f32],
+        value: f32,
+    ) {
+        self.materialize_node(node_idx);
+        let h = self.arena[node_idx as usize].hash;
+        self.arena[node_idx as usize].evaluation = value;
+
+        let mut cur = self.arena[node_idx as usize].parent;
+        while let Some(p_idx) = cur {
+            if self.arena[p_idx as usize].hash == h {
+                self.arena[node_idx as usize].is_expanded = true;
+                self.arena[node_idx as usize].evaluation = 0.0;
+                return;
+            }
+            cur = self.arena[p_idx as usize].parent;
+        }
+
+        if legal_moves.is_empty() {
+            self.arena[node_idx as usize].is_expanded = true;
+            return;
+        }
+
+        let child_turn_white = !self.arena[node_idx as usize].turn_white;
+        let mut priors: Vec<(Move, u16, f32)> = Vec::with_capacity(legal_moves.len());
+        let mut total_prior = 0.0f32;
+        for ((mv, idx), &raw_p) in legal_moves.iter().zip(gathered_probs.iter()) {
+            let p = raw_p.max(1e-8);
+            total_prior += p;
+            priors.push((mv.clone(), *idx, p));
+        }
+        if total_prior > 0.0 {
+            let inv = 1.0 / total_prior;
+            for item in priors.iter_mut() {
+                item.2 *= inv;
+            }
+        }
+
+        if self.eval_cache.len() >= 10_000 {
+            self.eval_cache.clear();
+        }
+        self.eval_cache.insert(
+            h,
+            CachedEval {
+                priors: priors.clone(),
+                value,
+            },
+        );
+
+        let start = self.arena.len() as u32;
+        let len = priors.len() as u16;
+        for (mv, idx, p) in priors {
+            self.arena
+                .push(MctsNode::new_child(node_idx, mv, idx, p, child_turn_white));
+        }
+        let node = &mut self.arena[node_idx as usize];
+        node.children_start = start;
+        node.children_len = len;
+        node.is_expanded = true;
+    }
+
     fn expand_from_cache(&mut self, node_idx: u32, h: u64) -> bool {
         let cached = match self.eval_cache.get(&h) {
             Some(c) => (c.priors.clone(), c.value),
@@ -704,6 +771,7 @@ pub struct BatchedSelfPlayRunner {
     rng: SmallRng,
     active: Vec<ActiveGame>,
     pending: Vec<PendingEval>,
+    unique_legal_moves: Vec<Vec<(Move, u16)>>,
     completed: Vec<CompletedGame>,
     nn_batches: usize,
     nn_evals: usize,
@@ -772,6 +840,7 @@ impl BatchedSelfPlayRunner {
             rng: SmallRng::seed_from_u64(seed),
             active,
             pending: Vec::with_capacity(concurrency),
+            unique_legal_moves: Vec::with_capacity(concurrency),
             completed: Vec::with_capacity(if eval_vs_random { 0 } else { n_games }),
             nn_batches: 0,
             nn_evals: 0,
@@ -1015,6 +1084,103 @@ impl BatchedSelfPlayRunner {
             // No pending NN evals: advance moves for any completed-budget games and loop
             self.advance_completed_moves();
         }
+    }
+
+    /// Advance all active games until each needs a GPU leaf evaluation, and also
+    /// return packed legal move indices [B, max_legal] (int32) so the GPU can gather
+    /// only legal moves (~150x smaller D2H PCIe transfer than full [B, 4672]).
+    fn step_to_leaves_with_legal<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyArray4<f32>>, Bound<'py, PyArray2<i32>>) {
+        let states_arr = self.step_to_leaves(py);
+        let batch_len = states_arr.shape()[0];
+        self.unique_legal_moves.clear();
+        if batch_len == 0 {
+            return (states_arr, PyArray2::zeros(py, [0, 1], false));
+        }
+
+        self.unique_legal_moves.resize_with(batch_len, Vec::new);
+        let mut seen = vec![false; batch_len];
+        let mut max_legal: usize = 1;
+
+        for req in &self.pending {
+            let u = req.unique_idx;
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            let pos = self.active[req.slot_idx].arena[req.node_idx as usize]
+                .pos
+                .as_ref()
+                .unwrap();
+            let moves = pos.legal_moves();
+            let mut vec = Vec::with_capacity(moves.len());
+            for mv in moves {
+                let idx = encode_move_shakmaty(&mv);
+                vec.push((mv, idx));
+            }
+            if vec.len() > max_legal {
+                max_legal = vec.len();
+            }
+            self.unique_legal_moves[u] = vec;
+        }
+
+        let mut packed = vec![0i32; batch_len * max_legal];
+        for (u, moves) in self.unique_legal_moves.iter().enumerate() {
+            let row_off = u * max_legal;
+            for (j, &(_, idx)) in moves.iter().enumerate() {
+                packed[row_off + j] = idx as i32;
+            }
+        }
+        let legal_arr = PyArray1::from_vec(py, packed)
+            .reshape([batch_len, max_legal])
+            .unwrap();
+        (states_arr, legal_arr)
+    }
+
+    /// Apply GPU-gathered legal-move probabilities [B, max_legal] and values [B].
+    fn apply_gathered_evaluations(
+        &mut self,
+        gathered_probs: PyReadonlyArray2<f32>,
+        values: PyReadonlyArray1<f32>,
+    ) -> PyResult<()> {
+        let pol_view = gathered_probs.as_array();
+        let val_view = values.as_array();
+
+        let pending = std::mem::take(&mut self.pending);
+        let unique_moves = std::mem::take(&mut self.unique_legal_moves);
+
+        for req in pending {
+            let moves = &unique_moves[req.unique_idx];
+            let n_legal = moves.len();
+            let row = pol_view.row(req.unique_idx);
+            let probs_slice: Vec<f32> = row.iter().take(n_legal).copied().collect();
+            let value = val_view[req.unique_idx];
+
+            let game = &mut self.active[req.slot_idx];
+            game.expand_from_gathered(req.node_idx, moves, &probs_slice, value);
+            match req.path {
+                None => {
+                    game.compute_root_priors(
+                        self.exploration_noise,
+                        self.dirichlet_alpha,
+                        self.dirichlet_epsilon,
+                        &mut self.rng,
+                    );
+                }
+                Some(path) => {
+                    let node = &game.arena[req.node_idx as usize];
+                    let eval = node.evaluation;
+                    let turn_white = node.turn_white;
+                    game.backup(&path, eval, turn_white);
+                    game.sims_done += 1;
+                }
+            }
+        }
+
+        self.advance_completed_moves();
+        Ok(())
     }
 
     /// Apply GPU policy [B, 4672] and value [B] outputs, back up, and advance completed moves.

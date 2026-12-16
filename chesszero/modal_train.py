@@ -275,9 +275,9 @@ def train_step_gpu(
 )
 def train_coordinator(
     epochs: int = 10,
-    self_play_workers: int = 16,
-    games_per_worker: int = 16,
-    parallel_games: int = 16,
+    self_play_workers: int = 4,
+    games_per_worker: int = 128,
+    parallel_games: int = 128,
     simulations: int = 64,
     blocks: int = 8,
     filters: int = 128,
@@ -508,9 +508,9 @@ def train_coordinator(
 @app.local_entrypoint()
 def main(
     epochs: int = 10,
-    self_play_workers: int = 16,
-    games_per_worker: int = 16,
-    parallel_games: int = 16,
+    self_play_workers: int = 4,
+    games_per_worker: int = 128,
+    parallel_games: int = 128,
     simulations: int = 64,
     blocks: int = 8,
     filters: int = 128,

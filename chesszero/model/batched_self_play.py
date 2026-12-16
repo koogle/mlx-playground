@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import mlx.core as mx
+from mlx.utils import tree_map
 import numpy as np
 
 from chess_engine.game import ChessGame
@@ -246,6 +247,83 @@ def _evaluate_pending_batch(
     return len(unique_inputs)
 
 
+def _make_fast_inference_fn(model, use_fp16: bool = True):
+    """Build a compiled, bucket-padded GPU inference callable for batched MCTS.
+
+    On GPU, casts weights/inputs to float16 (unlocking Tensor Cores on NVIDIA T4/L4
+    and 2x throughput on Apple Silicon) and pads batch sizes to fixed power-of-2
+    buckets so mx.compile compiles at most a few static shapes.
+    Returns (infer_fn, cleanup_fn).
+    """
+    on_gpu = mx.default_device() == mx.gpu
+    orig_params = None
+    dtype = mx.float32
+
+    if on_gpu and use_fp16 and hasattr(model, "parameters") and hasattr(model, "update"):
+        orig_params = model.parameters()
+        model.update(
+            tree_map(
+                lambda x: x.astype(mx.float16)
+                if isinstance(x, mx.array) and x.dtype == mx.float32
+                else x,
+                orig_params,
+            )
+        )
+        mx.eval(model.parameters())
+        dtype = mx.float16
+
+    def _raw_forward(x: mx.array):
+        p, v = model(x)
+        return p.astype(mx.float32), v.astype(mx.float32)
+
+    forward = mx.compile(_raw_forward) if on_gpu else _raw_forward
+
+    def _bucket_size(n: int) -> int:
+        if n <= 16:
+            return 16
+        if n <= 32:
+            return 32
+        if n <= 64:
+            return 64
+        if n <= 128:
+            return 128
+        return ((n + 63) // 64) * 64
+
+    def infer(leaves_np: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        n = len(leaves_np)
+        if on_gpu:
+            target_b = _bucket_size(n)
+            if target_b > n:
+                padded = np.zeros((target_b, *leaves_np.shape[1:]), dtype=np.float32)
+                padded[:n] = leaves_np
+                x = mx.array(padded, dtype=dtype)
+            else:
+                x = mx.array(leaves_np, dtype=dtype)
+            policies_mx, values_mx = forward(x)
+            mx.eval(policies_mx, values_mx)
+            policies_np = np.ascontiguousarray(
+                np.array(policies_mx[:n]), dtype=np.float32
+            )
+            values_np = np.ascontiguousarray(
+                np.array(values_mx[:n]).reshape(-1), dtype=np.float32
+            )
+            return policies_np, values_np
+
+        policies_mx, values_mx = forward(mx.array(leaves_np))
+        mx.eval(policies_mx, values_mx)
+        return (
+            np.ascontiguousarray(np.array(policies_mx), dtype=np.float32),
+            np.ascontiguousarray(np.array(values_mx).reshape(-1), dtype=np.float32),
+        )
+
+    def cleanup():
+        if orig_params is not None:
+            model.update(orig_params)
+            mx.eval(model.parameters())
+
+    return infer, cleanup
+
+
 def generate_games_batched(
     model,
     config: ModelConfig,
@@ -270,6 +348,7 @@ def generate_games_batched(
     if _rust_mcts is not None:
         was_training = getattr(model, "training", False)
         model.eval()
+        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
         start_time = time.time()
         seed = int(np.random.randint(0, 2**31 - 1))
         runner = _rust_mcts.BatchedSelfPlayRunner(
@@ -291,14 +370,10 @@ def generate_games_batched(
                 leaves = runner.step_to_leaves()
                 if len(leaves) == 0:
                     break
-                policies_mx, values_mx = model(mx.array(leaves))
-                mx.eval(policies_mx, values_mx)
-                policies_np = np.ascontiguousarray(np.array(policies_mx), dtype=np.float32)
-                values_np = np.ascontiguousarray(
-                    np.array(values_mx).reshape(-1), dtype=np.float32
-                )
+                policies_np, values_np = infer_fn(leaves)
                 runner.apply_evaluations(policies_np, values_np)
         finally:
+            cleanup_fn()
             model.train(was_training)
 
         raw_games, stats = runner.take_results()
@@ -498,6 +573,7 @@ def evaluate_vs_random_batched(
     if _rust_mcts is not None:
         was_training = getattr(model, "training", False)
         model.eval()
+        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
         seed = int(np.random.randint(0, 2**31 - 1))
         runner = _rust_mcts.BatchedSelfPlayRunner(
             n_games=n_games,
@@ -518,14 +594,10 @@ def evaluate_vs_random_batched(
                 leaves = runner.step_to_leaves()
                 if len(leaves) == 0:
                     break
-                policies_mx, values_mx = model(mx.array(leaves))
-                mx.eval(policies_mx, values_mx)
-                policies_np = np.ascontiguousarray(np.array(policies_mx), dtype=np.float32)
-                values_np = np.ascontiguousarray(
-                    np.array(values_mx).reshape(-1), dtype=np.float32
-                )
+                policies_np, values_np = infer_fn(leaves)
                 runner.apply_evaluations(policies_np, values_np)
         finally:
+            cleanup_fn()
             model.train(was_training)
         _, stats = runner.take_results()
         return stats

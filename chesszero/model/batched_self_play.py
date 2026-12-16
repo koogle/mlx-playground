@@ -387,9 +387,8 @@ def _make_fast_inference_fn(model, use_fp16: bool = True):
             return 128
         return 256
 
-    def infer_gathered(
-        leaves_np: np.ndarray, legal_idx_np: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    def submit_gathered(leaves_np: np.ndarray, legal_idx_np: np.ndarray):
+        """Launch GPU inference asynchronously via mx.async_eval; returns a handle."""
         n = len(leaves_np)
         k = legal_idx_np.shape[1]
         if on_gpu:
@@ -409,28 +408,36 @@ def _make_fast_inference_fn(model, use_fp16: bool = True):
                 idx_mx = mx.array(legal_idx_np)
 
             gathered_mx, values_mx = forward_gathered(x, idx_mx)
-            mx.eval(gathered_mx, values_mx)
-            gathered_np = np.ascontiguousarray(
-                np.array(gathered_mx[:n, :k]), dtype=np.float32
-            )
-            values_np = np.ascontiguousarray(
-                np.array(values_mx[:n]).reshape(-1), dtype=np.float32
-            )
-            return gathered_np, values_np
+            mx.async_eval(gathered_mx, values_mx)
+            return gathered_mx, values_mx, n, k
 
         gathered_mx, values_mx = forward_gathered(
             mx.array(leaves_np), mx.array(legal_idx_np)
         )
+        mx.async_eval(gathered_mx, values_mx)
+        return gathered_mx, values_mx, n, k
+
+    def finish_gathered(handle) -> Tuple[np.ndarray, np.ndarray]:
+        """Synchronize handle and copy compact [n, k] legal probs + [n] values to CPU."""
+        gathered_mx, values_mx, n, k = handle
         mx.eval(gathered_mx, values_mx)
-        return (
-            np.ascontiguousarray(np.array(gathered_mx), dtype=np.float32),
-            np.ascontiguousarray(np.array(values_mx).reshape(-1), dtype=np.float32),
+        gathered_np = np.ascontiguousarray(
+            np.array(gathered_mx[:n, :k]), dtype=np.float32
         )
+        values_np = np.ascontiguousarray(
+            np.array(values_mx[:n]).reshape(-1), dtype=np.float32
+        )
+        return gathered_np, values_np
+
+    def infer_gathered(
+        leaves_np: np.ndarray, legal_idx_np: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        return finish_gathered(submit_gathered(leaves_np, legal_idx_np))
 
     def cleanup():
         pass
 
-    return infer_gathered, cleanup
+    return infer_gathered, submit_gathered, finish_gathered, cleanup
 
 
 def generate_games_batched(
@@ -442,8 +449,9 @@ def generate_games_batched(
 ) -> Tuple[List[CompactGameRecord], Dict[str, float]]:
     """Play n_games in parallel using lockstep batched GPU inference.
 
-    Uses the Rust MCTS + bitboard engine (chesszero_rs) when installed (~60x faster
-    than Python MCTS), falling back to pure-Python BitBoard MCTS otherwise.
+    Uses the multithreaded Rust MCTS + bitboard engine (chesszero_rs) with async
+    double-buffering (overlapping GPU forward passes with parallel Rust MCTS) when
+    installed, falling back to pure-Python BitBoard MCTS otherwise.
     """
     logger = logging.getLogger(__name__)
     total_games = n_games if n_games is not None else config.n_games_per_iteration
@@ -457,50 +465,117 @@ def generate_games_batched(
     if _rust_mcts is not None:
         was_training = getattr(model, "training", False)
         model.eval()
-        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
+        infer_fn, submit_fn, finish_fn, cleanup_fn = _make_fast_inference_fn(model)
         start_time = time.time()
-        seed = int(np.random.randint(0, 2**31 - 1))
-        runner = _rust_mcts.BatchedSelfPlayRunner(
-            n_games=total_games,
-            parallel_games=concurrency,
-            n_simulations=n_simulations,
-            c_puct=float(config.c_puct),
-            dirichlet_alpha=float(config.dirichlet_alpha),
-            dirichlet_epsilon=float(config.dirichlet_epsilon),
-            temperature=float(config.temperature),
-            temp_decay_steps=int(config.temp_decay_steps),
-            temp_final=float(config.temp_final),
-            max_moves=int(move_cap),
-            seed=seed,
-            eval_vs_random=False,
-        )
+        base_seed = int(np.random.randint(0, 2**31 - 1))
+
+        def _make_runner(ng: int, pg: int, seed: int):
+            return _rust_mcts.BatchedSelfPlayRunner(
+                n_games=ng,
+                parallel_games=pg,
+                n_simulations=n_simulations,
+                c_puct=float(config.c_puct),
+                dirichlet_alpha=float(config.dirichlet_alpha),
+                dirichlet_epsilon=float(config.dirichlet_epsilon),
+                temperature=float(config.temperature),
+                temp_decay_steps=int(config.temp_decay_steps),
+                temp_final=float(config.temp_final),
+                max_moves=int(move_cap),
+                seed=seed,
+                eval_vs_random=False,
+            )
+
+        # Use double-buffering (2 game groups) when enough games/concurrency exist
+        use_double_buffer = total_games >= 4 and concurrency >= 4
+        if use_double_buffer:
+            n_a = total_games // 2
+            n_b = total_games - n_a
+            p_a = max(1, concurrency // 2)
+            p_b = max(1, concurrency - p_a)
+            runners = [
+                _make_runner(n_a, p_a, base_seed),
+                _make_runner(n_b, p_b, base_seed ^ 0x5A5A5A5A),
+            ]
+        else:
+            runners = [_make_runner(total_games, concurrency, base_seed)]
+
         try:
-            while not runner.is_done():
-                leaves, legal_idx = runner.step_to_leaves_with_legal()
-                if len(leaves) == 0:
-                    break
-                gathered_np, values_np = infer_fn(leaves, legal_idx)
-                runner.apply_gathered_evaluations(gathered_np, values_np)
+            if len(runners) == 2:
+                r_a, r_b = runners
+
+                def _step_and_submit(runner):
+                    if runner.is_done():
+                        return None
+                    leaves, legal_idx = runner.step_to_leaves_with_legal()
+                    if len(leaves) == 0:
+                        return None
+                    return submit_fn(leaves, legal_idx)
+
+                handle_a = _step_and_submit(r_a)
+                while handle_a is not None or not r_b.is_done():
+                    # While GPU evaluates group A, Rust steps group B across all CPU cores
+                    handle_b = _step_and_submit(r_b)
+                    if handle_a is not None:
+                        g_np, v_np = finish_fn(handle_a)
+                        r_a.apply_gathered_evaluations(g_np, v_np)
+                    # While GPU evaluates group B, Rust steps group A across all CPU cores
+                    handle_a = _step_and_submit(r_a)
+                    if handle_b is not None:
+                        g_np, v_np = finish_fn(handle_b)
+                        r_b.apply_gathered_evaluations(g_np, v_np)
+            else:
+                runner = runners[0]
+                while not runner.is_done():
+                    leaves, legal_idx = runner.step_to_leaves_with_legal()
+                    if len(leaves) == 0:
+                        break
+                    gathered_np, values_np = infer_fn(leaves, legal_idx)
+                    runner.apply_gathered_evaluations(gathered_np, values_np)
         finally:
             cleanup_fn()
             model.train(was_training)
 
-        raw_games, stats = runner.take_results()
-        completed = [
-            CompactGameRecord(
-                states=states,
-                policy_indices=pi_list,
-                policy_probs=pp_list,
-                white_result=float(w_res),
-                n_moves=int(n_mv),
-                terminated_by_cap=bool(capped),
-            )
-            for states, pi_list, pp_list, w_res, n_mv, capped in raw_games
-        ]
+        completed: List[CompactGameRecord] = []
+        total_w = total_b = total_d = total_capped = total_pos = total_batches = 0
+        weighted_evals = 0.0
+        for runner in runners:
+            raw_games, st = runner.take_results()
+            for states, pi_list, pp_list, w_res, n_mv, capped in raw_games:
+                completed.append(
+                    CompactGameRecord(
+                        states=states,
+                        policy_indices=pi_list,
+                        policy_probs=pp_list,
+                        white_result=float(w_res),
+                        n_moves=int(n_mv),
+                        terminated_by_cap=bool(capped),
+                    )
+                )
+            total_w += int(st["white_wins"])
+            total_b += int(st["black_wins"])
+            total_d += int(st["draws"])
+            total_capped += int(st["capped_draws"])
+            total_pos += int(st["total_positions"])
+            total_batches += int(st["nn_batches"])
+            weighted_evals += float(st["avg_batch_size"]) * int(st["nn_batches"])
+
         elapsed = max(time.time() - start_time, 1e-6)
-        stats["elapsed_s"] = elapsed
-        stats["games_per_min"] = stats["n_games"] / elapsed * 60.0
-        stats["positions_per_sec"] = stats["total_positions"] / elapsed
+        n_completed = len(completed)
+        stats = {
+            "n_games": n_completed,
+            "white_wins": total_w,
+            "black_wins": total_b,
+            "draws": total_d,
+            "capped_draws": total_capped,
+            "decisive_rate": (total_w + total_b) / max(n_completed, 1),
+            "total_positions": total_pos,
+            "avg_moves": total_pos / max(n_completed, 1),
+            "elapsed_s": elapsed,
+            "games_per_min": n_completed / elapsed * 60.0,
+            "positions_per_sec": total_pos / elapsed,
+            "nn_batches": total_batches,
+            "avg_batch_size": weighted_evals / max(total_batches, 1),
+        }
         logger.info(
             "Rust batched self-play: %d games in %.1fs (%.1f games/min, %.1f pos/s, avg batch=%.1f) | "
             "W/D/B: %d/%d/%d (decisive=%.1f%%, avg_moves=%.1f, capped=%d)",
@@ -509,12 +584,12 @@ def generate_games_batched(
             stats["games_per_min"],
             stats["positions_per_sec"],
             stats["avg_batch_size"],
-            stats["white_wins"],
-            stats["draws"],
-            stats["black_wins"],
+            total_w,
+            total_d,
+            total_b,
             stats["decisive_rate"] * 100.0,
             stats["avg_moves"],
-            stats["capped_draws"],
+            total_capped,
         )
         return completed, stats
 
@@ -682,7 +757,7 @@ def evaluate_vs_random_batched(
     if _rust_mcts is not None:
         was_training = getattr(model, "training", False)
         model.eval()
-        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
+        infer_fn, _, _, cleanup_fn = _make_fast_inference_fn(model)
         seed = int(np.random.randint(0, 2**31 - 1))
         runner = _rust_mcts.BatchedSelfPlayRunner(
             n_games=n_games,

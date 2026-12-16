@@ -14,6 +14,7 @@ use pyo3::types::{PyDict, PyList};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, Gamma};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use shakmaty::zobrist::{Zobrist64, ZobristHash};
 use shakmaty::{Chess, Color, EnPassantMode, File, Move, Position, Role, Square};
@@ -245,10 +246,11 @@ struct ActiveGame {
     n_moves: usize,
     // For random eval mode: None = self-play; Some(true) = model is White, Some(false) = model is Black
     model_is_white: Option<bool>,
+    rng: SmallRng,
 }
 
 impl ActiveGame {
-    fn new(model_is_white: Option<bool>) -> Self {
+    fn new(model_is_white: Option<bool>, seed: u64) -> Self {
         let pos = Chess::default();
         let h = pos_hash(&pos);
         let mut history_counts = FxHashMap::default();
@@ -267,7 +269,130 @@ impl ActiveGame {
             policy_probs: Vec::new(),
             n_moves: 0,
             model_is_white,
+            rng: SmallRng::seed_from_u64(seed),
         }
+    }
+
+    fn step_until_leaf(
+        &mut self,
+        n_simulations: u32,
+        c_puct: f64,
+        exploration_noise: bool,
+        dirichlet_alpha: f64,
+        dirichlet_epsilon: f32,
+    ) -> Option<(u32, Option<Vec<u32>>, (u64, u32, u32))> {
+        let root_idx = self.root_idx;
+        if !self.arena[root_idx as usize].is_expanded {
+            let h = self.arena[root_idx as usize].hash;
+            if self.expand_from_cache(root_idx, h) {
+                let mut rng = self.rng.clone();
+                self.compute_root_priors(
+                    exploration_noise,
+                    dirichlet_alpha,
+                    dirichlet_epsilon,
+                    &mut rng,
+                );
+                self.rng = rng;
+            } else {
+                let pos = self.arena[root_idx as usize].pos.as_ref().unwrap();
+                let key = (h, pos.fullmoves().get(), pos.halfmoves());
+                return Some((root_idx, None, key));
+            }
+        }
+
+        if self.root_priors.is_empty() && self.arena[root_idx as usize].children_len > 0 {
+            let mut rng = self.rng.clone();
+            self.compute_root_priors(
+                exploration_noise,
+                dirichlet_alpha,
+                dirichlet_epsilon,
+                &mut rng,
+            );
+            self.rng = rng;
+        }
+
+        if self.arena[root_idx as usize].children_len <= 1 {
+            self.sims_done = n_simulations;
+            return None;
+        }
+
+        while self.sims_done < n_simulations {
+            if self.sims_done >= 70 && self.should_stop() {
+                self.sims_done = n_simulations;
+                return None;
+            }
+
+            let mut node_idx = root_idx;
+            let mut path = Vec::with_capacity(16);
+            path.push(node_idx);
+            let mut visited_hashes: Vec<u64> = Vec::with_capacity(16);
+
+            loop {
+                self.materialize_node(node_idx);
+                let h = self.arena[node_idx as usize].hash;
+                let turn_white = self.arena[node_idx as usize].turn_white;
+
+                if visited_hashes.contains(&h) {
+                    self.backup(&path, 0.0, turn_white);
+                    self.sims_done += 1;
+                    break;
+                }
+                visited_hashes.push(h);
+
+                let rep = *self.history_counts.get(&h).unwrap_or(&0);
+                let term_val = {
+                    let pos = self.arena[node_idx as usize].pos.as_ref().unwrap();
+                    terminal_value_stm(pos, rep)
+                };
+                if let Some(v) = term_val {
+                    self.backup(&path, v, turn_white);
+                    self.sims_done += 1;
+                    break;
+                }
+
+                if !self.arena[node_idx as usize].is_expanded {
+                    if self.expand_from_cache(node_idx, h) {
+                        let eval = self.arena[node_idx as usize].evaluation;
+                        self.backup(&path, eval, turn_white);
+                        self.sims_done += 1;
+                        break;
+                    }
+                    let pos = self.arena[node_idx as usize].pos.as_ref().unwrap();
+                    let key = (h, pos.fullmoves().get(), pos.halfmoves());
+                    return Some((node_idx, Some(path), key));
+                }
+
+                if path.len() - 1 >= 50 || self.arena[node_idx as usize].children_len == 0 {
+                    let eval = self.arena[node_idx as usize].evaluation;
+                    self.backup(&path, eval, turn_white);
+                    self.sims_done += 1;
+                    break;
+                }
+
+                let mut rng = self.rng.clone();
+                let next = self.select_child(
+                    node_idx,
+                    c_puct,
+                    node_idx == root_idx,
+                    exploration_noise,
+                    &mut rng,
+                );
+                self.rng = rng;
+                match next {
+                    Some(c) => {
+                        node_idx = c;
+                        path.push(c);
+                    }
+                    None => {
+                        let eval = self.arena[node_idx as usize].evaluation;
+                        self.backup(&path, eval, turn_white);
+                        self.sims_done += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn materialize_node(&mut self, idx: u32) {
@@ -768,6 +893,7 @@ pub struct BatchedSelfPlayRunner {
     temp_final: f64,
     max_moves: usize,
     exploration_noise: bool,
+    base_seed: u64,
     rng: SmallRng,
     active: Vec<ActiveGame>,
     pending: Vec<PendingEval>,
@@ -823,7 +949,8 @@ impl BatchedSelfPlayRunner {
             } else {
                 None
             };
-            active.push(ActiveGame::new(color));
+            let gseed = seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            active.push(ActiveGame::new(color, gseed));
         }
         Self {
             total_games: n_games,
@@ -837,6 +964,7 @@ impl BatchedSelfPlayRunner {
             temp_final,
             max_moves,
             exploration_noise: !eval_vs_random,
+            base_seed: seed,
             rng: SmallRng::seed_from_u64(seed),
             active,
             pending: Vec::with_capacity(concurrency),
@@ -911,165 +1039,43 @@ impl BatchedSelfPlayRunner {
                 }
             }
 
-            // Step MCTS for every active game
-            for slot_idx in 0..self.active.len() {
-                let root_idx = self.active[slot_idx].root_idx;
-                if !self.active[slot_idx].arena[root_idx as usize].is_expanded {
-                    let h = self.active[slot_idx].arena[root_idx as usize].hash;
-                    if self.active[slot_idx].expand_from_cache(root_idx, h) {
-                        self.active[slot_idx].compute_root_priors(
-                            self.exploration_noise,
-                            self.dirichlet_alpha,
-                            self.dirichlet_epsilon,
-                            &mut self.rng,
-                        );
+            // Step MCTS in parallel across all active games using rayon!
+            let n_sims = self.n_simulations;
+            let c_puct = self.c_puct;
+            let expl = self.exploration_noise;
+            let alpha = self.dirichlet_alpha;
+            let eps = self.dirichlet_epsilon;
+
+            let slot_results: Vec<Option<(u32, Option<Vec<u32>>, (u64, u32, u32))>> =
+                py.allow_threads(|| {
+                    self.active
+                        .par_iter_mut()
+                        .map(|game| game.step_until_leaf(n_sims, c_puct, expl, alpha, eps))
+                        .collect()
+                });
+
+            for (slot_idx, res) in slot_results.into_iter().enumerate() {
+                if let Some((node_idx, path, key)) = res {
+                    let u_idx = if let Some(&existing) = hash_to_unique.get(&key) {
+                        existing
                     } else {
-                        let pos = self.active[slot_idx].arena[root_idx as usize]
+                        let id = unique_states.len() / STATE_SIZE;
+                        let base = unique_states.len();
+                        unique_states.resize(base + STATE_SIZE, 0.0);
+                        let pos = self.active[slot_idx].arena[node_idx as usize]
                             .pos
                             .as_ref()
                             .unwrap();
-                        let key = (h, pos.fullmoves().get(), pos.halfmoves());
-                        let u_idx = if let Some(&existing) = hash_to_unique.get(&key) {
-                            existing
-                        } else {
-                            let id = unique_states.len() / STATE_SIZE;
-                            let base = unique_states.len();
-                            unique_states.resize(base + STATE_SIZE, 0.0);
-                            write_board_state(pos, &mut unique_states[base..base + STATE_SIZE]);
-                            hash_to_unique.insert(key, id);
-                            id
-                        };
-                        self.pending.push(PendingEval {
-                            slot_idx,
-                            node_idx: root_idx,
-                            path: None,
-                            unique_idx: u_idx,
-                        });
-                        continue;
-                    }
-                }
-
-                if self.active[slot_idx].root_priors.is_empty()
-                    && self.active[slot_idx].arena[root_idx as usize].children_len > 0
-                {
-                    self.active[slot_idx].compute_root_priors(
-                        self.exploration_noise,
-                        self.dirichlet_alpha,
-                        self.dirichlet_epsilon,
-                        &mut self.rng,
-                    );
-                }
-
-                // Single legal move or no legal moves -> skip simulations
-                if self.active[slot_idx].arena[root_idx as usize].children_len <= 1 {
-                    self.active[slot_idx].sims_done = self.n_simulations;
-                    continue;
-                }
-
-                // Run cached/terminal simulations until we need 1 uncached NN leaf or finish budget
-                while self.active[slot_idx].sims_done < self.n_simulations {
-                    if self.active[slot_idx].sims_done >= 70 && self.active[slot_idx].should_stop()
-                    {
-                        self.active[slot_idx].sims_done = self.n_simulations;
-                        break;
-                    }
-
-                    let mut node_idx = root_idx;
-                    let mut path = Vec::with_capacity(16);
-                    path.push(node_idx);
-                    let mut visited_hashes: Vec<u64> = Vec::with_capacity(16);
-
-                    loop {
-                        self.active[slot_idx].materialize_node(node_idx);
-                        let h = self.active[slot_idx].arena[node_idx as usize].hash;
-                        let turn_white = self.active[slot_idx].arena[node_idx as usize].turn_white;
-
-                        if visited_hashes.contains(&h) {
-                            self.active[slot_idx].backup(&path, 0.0, turn_white);
-                            self.active[slot_idx].sims_done += 1;
-                            break;
-                        }
-                        visited_hashes.push(h);
-
-                        let rep = *self.active[slot_idx].history_counts.get(&h).unwrap_or(&0);
-                        let term_val = {
-                            let pos = self.active[slot_idx].arena[node_idx as usize]
-                                .pos
-                                .as_ref()
-                                .unwrap();
-                            terminal_value_stm(pos, rep)
-                        };
-                        if let Some(v) = term_val {
-                            self.active[slot_idx].backup(&path, v, turn_white);
-                            self.active[slot_idx].sims_done += 1;
-                            break;
-                        }
-
-                        if !self.active[slot_idx].arena[node_idx as usize].is_expanded {
-                            if self.active[slot_idx].expand_from_cache(node_idx, h) {
-                                let eval = self.active[slot_idx].arena[node_idx as usize].evaluation;
-                                self.active[slot_idx].backup(&path, eval, turn_white);
-                                self.active[slot_idx].sims_done += 1;
-                                break;
-                            }
-                            let pos = self.active[slot_idx].arena[node_idx as usize]
-                                .pos
-                                .as_ref()
-                                .unwrap();
-                            let key = (h, pos.fullmoves().get(), pos.halfmoves());
-                            let u_idx = if let Some(&existing) = hash_to_unique.get(&key) {
-                                existing
-                            } else {
-                                let id = unique_states.len() / STATE_SIZE;
-                                let base = unique_states.len();
-                                unique_states.resize(base + STATE_SIZE, 0.0);
-                                write_board_state(pos, &mut unique_states[base..base + STATE_SIZE]);
-                                hash_to_unique.insert(key, id);
-                                id
-                            };
-                            self.pending.push(PendingEval {
-                                slot_idx,
-                                node_idx,
-                                path: Some(path),
-                                unique_idx: u_idx,
-                            });
-                            break;
-                        }
-
-                        if path.len() - 1 >= 50
-                            || self.active[slot_idx].arena[node_idx as usize].children_len == 0
-                        {
-                            let eval = self.active[slot_idx].arena[node_idx as usize].evaluation;
-                            self.active[slot_idx].backup(&path, eval, turn_white);
-                            self.active[slot_idx].sims_done += 1;
-                            break;
-                        }
-
-                        let next = self.active[slot_idx].select_child(
-                            node_idx,
-                            self.c_puct,
-                            node_idx == root_idx,
-                            self.exploration_noise,
-                            &mut self.rng,
-                        );
-                        match next {
-                            Some(c) => {
-                                node_idx = c;
-                                path.push(c);
-                            }
-                            None => {
-                                let eval = self.active[slot_idx].arena[node_idx as usize].evaluation;
-                                self.active[slot_idx].backup(&path, eval, turn_white);
-                                self.active[slot_idx].sims_done += 1;
-                                break;
-                            }
-                        }
-                    }
-
-                    // If we queued a pending leaf for this slot, move to the next active game
-                    if self.pending.last().map(|p| p.slot_idx) == Some(slot_idx) {
-                        break;
-                    }
+                        write_board_state(pos, &mut unique_states[base..base + STATE_SIZE]);
+                        hash_to_unique.insert(key, id);
+                        id
+                    };
+                    self.pending.push(PendingEval {
+                        slot_idx,
+                        node_idx,
+                        path,
+                        unique_idx: u_idx,
+                    });
                 }
             }
 
@@ -1100,86 +1106,120 @@ impl BatchedSelfPlayRunner {
             return (states_arr, PyArray2::zeros(py, [0, 1], false));
         }
 
-        self.unique_legal_moves.resize_with(batch_len, Vec::new);
-        let mut seen = vec![false; batch_len];
-        let mut max_legal: usize = 1;
+        let (unique_moves, packed, max_legal) = py.allow_threads(|| {
+            // Map each unique_idx -> first (slot_idx, node_idx)
+            let mut rep_slots: Vec<Option<(usize, u32)>> = vec![None; batch_len];
+            for req in &self.pending {
+                if rep_slots[req.unique_idx].is_none() {
+                    rep_slots[req.unique_idx] = Some((req.slot_idx, req.node_idx));
+                }
+            }
 
-        for req in &self.pending {
-            let u = req.unique_idx;
-            if seen[u] {
-                continue;
-            }
-            seen[u] = true;
-            let pos = self.active[req.slot_idx].arena[req.node_idx as usize]
-                .pos
-                .as_ref()
-                .unwrap();
-            let moves = pos.legal_moves();
-            let mut vec = Vec::with_capacity(moves.len());
-            for mv in moves {
-                let idx = encode_move_shakmaty(&mv);
-                vec.push((mv, idx));
-            }
-            if vec.len() > max_legal {
-                max_legal = vec.len();
-            }
-            self.unique_legal_moves[u] = vec;
-        }
+            // Compute legal moves for all unique leaves in parallel with rayon
+            let active_ref = &self.active;
+            let unique_moves: Vec<Vec<(Move, u16)>> = rep_slots
+                .par_iter()
+                .map(|opt| {
+                    let (slot_idx, node_idx) = opt.unwrap();
+                    let pos = active_ref[slot_idx].arena[node_idx as usize]
+                        .pos
+                        .as_ref()
+                        .unwrap();
+                    let moves = pos.legal_moves();
+                    let mut vec = Vec::with_capacity(moves.len());
+                    for mv in moves {
+                        let idx = encode_move_shakmaty(&mv);
+                        vec.push((mv, idx));
+                    }
+                    vec
+                })
+                .collect();
 
-        let mut packed = vec![0i32; batch_len * max_legal];
-        for (u, moves) in self.unique_legal_moves.iter().enumerate() {
-            let row_off = u * max_legal;
-            for (j, &(_, idx)) in moves.iter().enumerate() {
-                packed[row_off + j] = idx as i32;
+            let max_legal = unique_moves
+                .iter()
+                .map(|v| v.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+
+            let mut packed = vec![0i32; batch_len * max_legal];
+            for (u, moves) in unique_moves.iter().enumerate() {
+                let row_off = u * max_legal;
+                for (j, &(_, idx)) in moves.iter().enumerate() {
+                    packed[row_off + j] = idx as i32;
+                }
             }
-        }
+            (unique_moves, packed, max_legal)
+        });
+
+        self.unique_legal_moves = unique_moves;
         let legal_arr = PyArray1::from_vec(py, packed)
             .reshape([batch_len, max_legal])
             .unwrap();
         (states_arr, legal_arr)
     }
 
-    /// Apply GPU-gathered legal-move probabilities [B, max_legal] and values [B].
+    /// Apply GPU-gathered legal-move probabilities [B, max_legal] and values [B] in parallel.
     fn apply_gathered_evaluations(
         &mut self,
+        py: Python<'_>,
         gathered_probs: PyReadonlyArray2<f32>,
         values: PyReadonlyArray1<f32>,
     ) -> PyResult<()> {
         let pol_view = gathered_probs.as_array();
         let val_view = values.as_array();
+        let stride = pol_view.ncols();
+        let pol_flat: Vec<f32> = pol_view.iter().copied().collect();
+        let val_vec: Vec<f32> = val_view.iter().copied().collect();
 
         let pending = std::mem::take(&mut self.pending);
         let unique_moves = std::mem::take(&mut self.unique_legal_moves);
 
-        for req in pending {
-            let moves = &unique_moves[req.unique_idx];
-            let n_legal = moves.len();
-            let row = pol_view.row(req.unique_idx);
-            let probs_slice: Vec<f32> = row.iter().take(n_legal).copied().collect();
-            let value = val_view[req.unique_idx];
+        let expl = self.exploration_noise;
+        let alpha = self.dirichlet_alpha;
+        let eps = self.dirichlet_epsilon;
 
-            let game = &mut self.active[req.slot_idx];
-            game.expand_from_gathered(req.node_idx, moves, &probs_slice, value);
-            match req.path {
-                None => {
-                    game.compute_root_priors(
-                        self.exploration_noise,
-                        self.dirichlet_alpha,
-                        self.dirichlet_epsilon,
-                        &mut self.rng,
-                    );
-                }
-                Some(path) => {
-                    let node = &game.arena[req.node_idx as usize];
-                    let eval = node.evaluation;
-                    let turn_white = node.turn_white;
-                    game.backup(&path, eval, turn_white);
-                    game.sims_done += 1;
-                }
+        py.allow_threads(|| {
+            // Map each slot_idx -> its pending request (at most 1 per slot)
+            let mut slot_reqs: Vec<Option<PendingEval>> =
+                (0..self.active.len()).map(|_| None).collect();
+            for req in pending {
+                let s = req.slot_idx;
+                slot_reqs[s] = Some(req);
             }
-        }
 
-        self.advance_completed_moves();
+            self.active
+                .par_iter_mut()
+                .zip(slot_reqs.into_par_iter())
+                .for_each(|(game, opt_req)| {
+                    if let Some(req) = opt_req {
+                        let moves = &unique_moves[req.unique_idx];
+                        let n_legal = moves.len();
+                        let row_off = req.unique_idx * stride;
+                        let probs_slice = &pol_flat[row_off..row_off + n_legal];
+                        let value = val_vec[req.unique_idx];
+
+                        game.expand_from_gathered(req.node_idx, moves, probs_slice, value);
+                        match req.path {
+                            None => {
+                                let mut rng = game.rng.clone();
+                                game.compute_root_priors(expl, alpha, eps, &mut rng);
+                                game.rng = rng;
+                            }
+                            Some(path) => {
+                                let node = &game.arena[req.node_idx as usize];
+                                let eval = node.evaluation;
+                                let turn_white = node.turn_white;
+                                game.backup(&path, eval, turn_white);
+                                game.sims_done += 1;
+                            }
+                        }
+                    }
+                });
+
+            self.advance_completed_moves();
+        });
+
         Ok(())
     }
 
@@ -1366,7 +1406,8 @@ impl BatchedSelfPlayRunner {
             } else {
                 None
             };
-            std::mem::replace(&mut self.active[slot_idx], ActiveGame::new(color))
+            let gseed = self.base_seed ^ (gid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            std::mem::replace(&mut self.active[slot_idx], ActiveGame::new(color, gseed))
         } else {
             self.active.swap_remove(slot_idx)
         };

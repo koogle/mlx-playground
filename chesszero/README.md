@@ -131,9 +131,9 @@ maturin develop --release -m chesszero/rust_mcts/Cargo.toml
 python chesszero/train.py --batched --parallel-games 64 \
   --blocks 8 --filters 128 --simulations 64 --replay-buffer-size 150000
 
-# Distributed pure self-play on Modal (CPU coordinator + 16 T4 workers + short L4 train steps)
+# Distributed pure self-play on Modal (CPU coordinator + 4 T4 workers + short L4 train steps)
 modal run --detach chesszero/modal_train.py \
-  --epochs 60 --self-play-workers 16 --games-per-worker 16 \
+  --epochs 60 --self-play-workers 4 --games-per-worker 128 --parallel-games 128 \
   --simulations 64 --max-moves 300 --decisive-fraction 0.5
 
 # Evaluate a saved Modal checkpoint with the Elo gauntlet

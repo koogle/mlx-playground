@@ -88,9 +88,113 @@ def run_elo_gauntlet(
         _init_root_if_needed,
         _step_simulation_until_leaf,
     )
-    from model.fast_board import FastChessGame, _move_to_tuple
     from model.mcts import GameSearchCache, MCTS
     from model.network import ChessNet
+    import numpy as np
+
+    _SQ_TO_RC = tuple(divmod(sq, 8) for sq in range(64))
+    _BYTE_TO_BITS = np.unpackbits(
+        np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little"
+    ).astype(np.float32)
+
+    def _move_to_tuple(move: chess.Move):
+        src, dst = _SQ_TO_RC[move.from_square], _SQ_TO_RC[move.to_square]
+        return (src, (dst[0], dst[1], move.promotion - 1)) if move.promotion else (src, dst)
+
+    class _EvalBoard:
+        def __init__(self, board=None, position_history=None):
+            self._board = board if board is not None else chess.Board()
+            self._state_cache = None
+            self.position_history = (
+                position_history
+                if position_history is not None
+                else {self._board._transposition_key(): 1}
+            )
+
+        @property
+        def state(self):
+            if self._state_cache is not None:
+                return self._state_cache
+            b = self._board
+            arr = np.zeros((19, 8, 8), dtype=np.float32)
+            w, bk = b.occupied_co[chess.WHITE], b.occupied_co[chess.BLACK]
+            for i, mask in enumerate(
+                (b.pawns & w, b.knights & w, b.bishops & w, b.rooks & w, b.queens & w, b.kings & w,
+                 b.pawns & bk, b.knights & bk, b.bishops & bk, b.rooks & bk, b.queens & bk, b.kings & bk)
+            ):
+                if mask:
+                    raw = mask.to_bytes(8, "little")
+                    for r in range(8):
+                        if raw[r]:
+                            arr[i, r] = _BYTE_TO_BITS[raw[r]]
+            if b.turn:
+                arr[12].fill(1.0)
+            for plane, bit in ((13, chess.BB_H1), (14, chess.BB_A1), (15, chess.BB_H8), (16, chess.BB_A8)):
+                if b.castling_rights & bit:
+                    arr[plane].fill(1.0)
+            arr[17].fill((2 * (b.fullmove_number - 1) + (0 if b.turn else 1)) / 200.0)
+            arr[18].fill(b.halfmove_clock / 100.0)
+            self._state_cache = arr
+            return arr
+
+        def board_key(self):
+            return self._board._transposition_key()
+
+        def get_hash(self):
+            return hash(self._board._transposition_key())
+
+        def get_current_turn(self):
+            return 0 if self._board.turn else 1
+
+        def get_all_valid_moves_list(self):
+            return tuple(_move_to_tuple(m) for m in self._board.legal_moves)
+
+        def copy(self):
+            return _EvalBoard(self._board.copy(stack=False), self.position_history.copy())
+
+        def _with_search_history(self, parent):
+            hist = parent.position_history.copy()
+            key = self._board._transposition_key()
+            hist[key] = hist.get(key, 0) + 1
+            return _EvalBoard(self._board, hist)
+
+        def make_move(self, source, target):
+            mv = chess.Move(
+                source[0] * 8 + source[1],
+                target[0] * 8 + target[1],
+                promotion=(target[2] + 1) if len(target) == 3 else None,
+            )
+            if not self._board.is_legal(mv):
+                return False
+            self._board.push(mv)
+            self._state_cache = None
+            key = self._board._transposition_key()
+            self.position_history[key] = self.position_history.get(key, 0) + 1
+            return True
+
+        def is_draw(self):
+            return (
+                self._board.halfmove_clock >= 100
+                or self.position_history.get(self._board._transposition_key(), 0) >= 3
+                or self._board.is_insufficient_material()
+            )
+
+        def is_game_over(self):
+            return self.is_draw() or not any(self._board.legal_moves)
+
+        def get_game_result(self, perspective_color=None):
+            turn = self.get_current_turn()
+            persp = turn if perspective_color is None else perspective_color
+            if not any(self._board.legal_moves):
+                return (-1.0 if persp == turn else 1.0) if self._board.is_check() else 0.0
+            return 0.0 if self.is_draw() else None
+
+    class FastChessGame:
+        def __init__(self):
+            self.board = _EvalBoard()
+
+        def make_move(self, source, target):
+            return self.board.make_move(source, target)
 
     ckpt_dir = Path("/checkpoints") / run_name
     model, state = ChessNet.load_checkpoint(ckpt_dir, epoch)

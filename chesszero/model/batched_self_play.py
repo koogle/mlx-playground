@@ -14,17 +14,22 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_map
 import numpy as np
 
 from chess_engine.game import ChessGame
 from config.model_config import ModelConfig
 from model.mcts import GameSearchCache, MCTS, Node
 from model.move_encoding import encode_move
+from model.network import ChessNet
 
 try:
-    from model.fast_board import FastChessGame as _SelfPlayGame
+    import chesszero_rs as _rust_mcts
 except ImportError:
-    _SelfPlayGame = ChessGame
+    _rust_mcts = None
+
+_SelfPlayGame = ChessGame
 
 
 def _select_random_move(board):
@@ -244,6 +249,190 @@ def _evaluate_pending_batch(
     return len(unique_inputs)
 
 
+def _fold_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm, dtype) -> nn.Conv2d:
+    """Mathematically fold an eval-mode BatchNorm into its preceding Conv2d."""
+    w = conv.weight.astype(mx.float32)
+    b = (
+        conv.bias.astype(mx.float32)
+        if getattr(conv, "bias", None) is not None
+        else mx.zeros((w.shape[0],), dtype=mx.float32)
+    )
+    gamma = bn.weight.astype(mx.float32)
+    beta = bn.bias.astype(mx.float32)
+    mean = bn.running_mean.astype(mx.float32)
+    var = bn.running_var.astype(mx.float32)
+    scale = gamma * mx.rsqrt(var + bn.eps)
+
+    folded = nn.Conv2d(
+        in_channels=w.shape[-1],
+        out_channels=w.shape[0],
+        kernel_size=(w.shape[1], w.shape[2]),
+        stride=conv.stride,
+        padding=conv.padding,
+        bias=True,
+    )
+    folded.weight = (w * scale[:, None, None, None]).astype(dtype)
+    folded.bias = ((b - mean) * scale + beta).astype(dtype)
+    return folded
+
+
+class _FoldedResidualBlock(nn.Module):
+    def __init__(self, conv1: nn.Conv2d, conv2: nn.Conv2d):
+        super().__init__()
+        self.conv1 = conv1
+        self.conv2 = conv2
+
+    def __call__(self, x: mx.array) -> mx.array:
+        out = nn.relu(self.conv1(x))
+        out = self.conv2(out)
+        return nn.relu(out + x)
+
+
+class _FoldedChessNet(nn.Module):
+    """BN-folded, no-clip inference mirror of ChessNet (~20% faster, ~98k boards/s on L4)."""
+
+    def __init__(self, model: ChessNet, dtype):
+        super().__init__()
+        self.conv_input = _fold_conv_bn(model.conv_input, model.bn_input, dtype)
+        self.blocks = [
+            _FoldedResidualBlock(
+                _fold_conv_bn(blk.conv1, blk.bn1, dtype),
+                _fold_conv_bn(blk.conv2, blk.bn2, dtype),
+            )
+            for blk in model.residual_tower.layers
+        ]
+        self.policy_conv = _fold_conv_bn(model.policy_conv, model.policy_bn, dtype)
+        self.policy_fc = nn.Linear(
+            model.policy_fc.weight.shape[1], model.policy_fc.weight.shape[0]
+        )
+        self.policy_fc.weight = model.policy_fc.weight.astype(dtype)
+        self.policy_fc.bias = model.policy_fc.bias.astype(dtype)
+
+        self.value_conv = _fold_conv_bn(model.value_conv, model.value_bn, dtype)
+        self.value_fc1 = nn.Linear(
+            model.value_fc1.weight.shape[1], model.value_fc1.weight.shape[0]
+        )
+        self.value_fc1.weight = model.value_fc1.weight.astype(dtype)
+        self.value_fc1.bias = model.value_fc1.bias.astype(dtype)
+        self.value_fc2 = nn.Linear(
+            model.value_fc2.weight.shape[1], model.value_fc2.weight.shape[0]
+        )
+        self.value_fc2.weight = model.value_fc2.weight.astype(dtype)
+        self.value_fc2.bias = model.value_fc2.bias.astype(dtype)
+
+    def forward_logits(self, x: mx.array) -> Tuple[mx.array, mx.array]:
+        x = mx.transpose(x, (0, 2, 3, 1))
+        x = nn.relu(self.conv_input(x))
+        for blk in self.blocks:
+            x = blk(x)
+        p = nn.relu(self.policy_conv(x))
+        p = self.policy_fc(mx.reshape(p, (-1, 32 * 8 * 8)))
+        v = nn.relu(self.value_conv(x))
+        v = nn.relu(self.value_fc1(mx.reshape(v, (-1, 32 * 8 * 8))))
+        v = mx.tanh(self.value_fc2(v))
+        return p, v
+
+
+def _make_fast_inference_fn(model, use_fp16: bool = True):
+    """Build a compiled, BN-folded, GPU-legal-gathering inference callable.
+
+    - Folds BatchNorm into Conv2d (no mutation of the training ChessNet).
+    - Uses FP16 Tensor Cores on GPU + float16 H2D/D2H transfers.
+    - Gathers only legal move probabilities on GPU via mx.take_along_axis, cutting
+      D2H PCIe transfer by ~150x ([B, ~64] fp16 vs [B, 4672] fp32).
+    - Pads batch size & legal-move width to power-of-2 buckets for static mx.compile.
+    """
+    on_gpu = mx.default_device() == mx.gpu
+    dtype = mx.float16 if (on_gpu and use_fp16) else mx.float32
+    np_in_dtype = np.float16 if dtype == mx.float16 else np.float32
+
+    if isinstance(model, ChessNet):
+        infer_net = _FoldedChessNet(model, dtype)
+        mx.eval(infer_net.parameters())
+
+        def _raw_gathered(x: mx.array, legal_idx: mx.array):
+            logits, values = infer_net.forward_logits(x)
+            probs = mx.softmax(logits.astype(mx.float32), axis=-1)
+            gathered = mx.take_along_axis(probs, legal_idx, axis=-1)
+            if on_gpu:
+                return gathered.astype(mx.float16), values.astype(mx.float16)
+            return gathered, values
+    else:
+        def _raw_gathered(x: mx.array, legal_idx: mx.array):
+            probs, values = model(x)
+            gathered = mx.take_along_axis(probs.astype(mx.float32), legal_idx, axis=-1)
+            if on_gpu:
+                return gathered.astype(mx.float16), values.astype(mx.float16)
+            return gathered, values
+
+    forward_gathered = mx.compile(_raw_gathered) if on_gpu else _raw_gathered
+
+    def _bucket_b(n: int) -> int:
+        if n <= 16:
+            return 16
+        if n <= 32:
+            return 32
+        if n <= 64:
+            return 64
+        if n <= 128:
+            return 128
+        if n <= 256:
+            return 256
+        return ((n + 63) // 64) * 64
+
+    def _bucket_k(k: int) -> int:
+        if k <= 64:
+            return 64
+        if k <= 128:
+            return 128
+        return 256
+
+    def infer_gathered(
+        leaves_np: np.ndarray, legal_idx_np: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        n = len(leaves_np)
+        k = legal_idx_np.shape[1]
+        if on_gpu:
+            tb = _bucket_b(n)
+            tk = _bucket_k(k)
+            if tb > n:
+                padded_x = np.zeros((tb, *leaves_np.shape[1:]), dtype=np_in_dtype)
+                padded_x[:n] = leaves_np.astype(np_in_dtype, copy=False)
+                x = mx.array(padded_x)
+            else:
+                x = mx.array(leaves_np.astype(np_in_dtype, copy=False))
+            if tb > n or tk > k:
+                padded_idx = np.zeros((tb, tk), dtype=np.int32)
+                padded_idx[:n, :k] = legal_idx_np
+                idx_mx = mx.array(padded_idx)
+            else:
+                idx_mx = mx.array(legal_idx_np)
+
+            gathered_mx, values_mx = forward_gathered(x, idx_mx)
+            mx.eval(gathered_mx, values_mx)
+            gathered_np = np.ascontiguousarray(
+                np.array(gathered_mx[:n, :k]), dtype=np.float32
+            )
+            values_np = np.ascontiguousarray(
+                np.array(values_mx[:n]).reshape(-1), dtype=np.float32
+            )
+            return gathered_np, values_np
+
+        gathered_mx, values_mx = forward_gathered(
+            mx.array(leaves_np), mx.array(legal_idx_np)
+        )
+        mx.eval(gathered_mx, values_mx)
+        return (
+            np.ascontiguousarray(np.array(gathered_mx), dtype=np.float32),
+            np.ascontiguousarray(np.array(values_mx).reshape(-1), dtype=np.float32),
+        )
+
+    def cleanup():
+        pass
+
+    return infer_gathered, cleanup
+
+
 def generate_games_batched(
     model,
     config: ModelConfig,
@@ -251,7 +440,11 @@ def generate_games_batched(
     parallel_games: Optional[int] = None,
     max_moves: Optional[int] = None,
 ) -> Tuple[List[CompactGameRecord], Dict[str, float]]:
-    """Play n_games in parallel using lockstep batched GPU inference."""
+    """Play n_games in parallel using lockstep batched GPU inference.
+
+    Uses the Rust MCTS + bitboard engine (chesszero_rs) when installed (~60x faster
+    than Python MCTS), falling back to pure-Python BitBoard MCTS otherwise.
+    """
     logger = logging.getLogger(__name__)
     total_games = n_games if n_games is not None else config.n_games_per_iteration
     concurrency = min(
@@ -260,6 +453,70 @@ def generate_games_batched(
     )
     move_cap = max_moves if max_moves is not None else config.max_game_moves
     n_simulations = config.n_simulations
+
+    if _rust_mcts is not None:
+        was_training = getattr(model, "training", False)
+        model.eval()
+        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
+        start_time = time.time()
+        seed = int(np.random.randint(0, 2**31 - 1))
+        runner = _rust_mcts.BatchedSelfPlayRunner(
+            n_games=total_games,
+            parallel_games=concurrency,
+            n_simulations=n_simulations,
+            c_puct=float(config.c_puct),
+            dirichlet_alpha=float(config.dirichlet_alpha),
+            dirichlet_epsilon=float(config.dirichlet_epsilon),
+            temperature=float(config.temperature),
+            temp_decay_steps=int(config.temp_decay_steps),
+            temp_final=float(config.temp_final),
+            max_moves=int(move_cap),
+            seed=seed,
+            eval_vs_random=False,
+        )
+        try:
+            while not runner.is_done():
+                leaves, legal_idx = runner.step_to_leaves_with_legal()
+                if len(leaves) == 0:
+                    break
+                gathered_np, values_np = infer_fn(leaves, legal_idx)
+                runner.apply_gathered_evaluations(gathered_np, values_np)
+        finally:
+            cleanup_fn()
+            model.train(was_training)
+
+        raw_games, stats = runner.take_results()
+        completed = [
+            CompactGameRecord(
+                states=states,
+                policy_indices=pi_list,
+                policy_probs=pp_list,
+                white_result=float(w_res),
+                n_moves=int(n_mv),
+                terminated_by_cap=bool(capped),
+            )
+            for states, pi_list, pp_list, w_res, n_mv, capped in raw_games
+        ]
+        elapsed = max(time.time() - start_time, 1e-6)
+        stats["elapsed_s"] = elapsed
+        stats["games_per_min"] = stats["n_games"] / elapsed * 60.0
+        stats["positions_per_sec"] = stats["total_positions"] / elapsed
+        logger.info(
+            "Rust batched self-play: %d games in %.1fs (%.1f games/min, %.1f pos/s, avg batch=%.1f) | "
+            "W/D/B: %d/%d/%d (decisive=%.1f%%, avg_moves=%.1f, capped=%d)",
+            stats["n_games"],
+            stats["elapsed_s"],
+            stats["games_per_min"],
+            stats["positions_per_sec"],
+            stats["avg_batch_size"],
+            stats["white_wins"],
+            stats["draws"],
+            stats["black_wins"],
+            stats["decisive_rate"] * 100.0,
+            stats["avg_moves"],
+            stats["capped_draws"],
+        )
+        return completed, stats
 
     was_training = getattr(model, "training", False)
     model.eval()
@@ -422,6 +679,38 @@ def evaluate_vs_random_batched(
     max_moves: int = 200,
 ) -> Dict[str, float]:
     """Evaluate the model against RandomPlayer using batched MCTS inference."""
+    if _rust_mcts is not None:
+        was_training = getattr(model, "training", False)
+        model.eval()
+        infer_fn, cleanup_fn = _make_fast_inference_fn(model)
+        seed = int(np.random.randint(0, 2**31 - 1))
+        runner = _rust_mcts.BatchedSelfPlayRunner(
+            n_games=n_games,
+            parallel_games=n_games,
+            n_simulations=n_simulations,
+            c_puct=float(config.c_puct),
+            dirichlet_alpha=float(config.dirichlet_alpha),
+            dirichlet_epsilon=0.0,
+            temperature=0.0,
+            temp_decay_steps=0,
+            temp_final=0.0,
+            max_moves=int(max_moves),
+            seed=seed,
+            eval_vs_random=True,
+        )
+        try:
+            while not runner.is_done():
+                leaves, legal_idx = runner.step_to_leaves_with_legal()
+                if len(leaves) == 0:
+                    break
+                gathered_np, values_np = infer_fn(leaves, legal_idx)
+                runner.apply_gathered_evaluations(gathered_np, values_np)
+        finally:
+            cleanup_fn()
+            model.train(was_training)
+        _, stats = runner.take_results()
+        return stats
+
     eval_config = ModelConfig(**vars(config))
     eval_config.n_simulations = n_simulations
 

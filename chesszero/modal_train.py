@@ -308,7 +308,7 @@ def train_step_gpu(
 @app.function(
     image=cpu_image,
     cpu=2.0,
-    memory=8192,
+    memory=12288,
     volumes={"/checkpoints": volume},
     timeout=86400,
 )

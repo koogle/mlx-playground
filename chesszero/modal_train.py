@@ -15,6 +15,8 @@ Usage:
 from __future__ import annotations
 
 import logging
+import math
+import re
 import sys
 import tempfile
 import time
@@ -194,12 +196,47 @@ def eval_vs_random_gpu(
     )
 
 
+def _find_latest_checkpoint_epoch(ckpt_dir: Path) -> Optional[int]:
+    """Return the highest completed epoch manifest in ckpt_dir, or None."""
+    latest = None
+    for path in ckpt_dir.glob("state_epoch_*.json"):
+        m = re.fullmatch(r"state_epoch_(\d+)\.json", path.name)
+        if m:
+            ep = int(m.group(1))
+            if latest is None or ep > latest:
+                latest = ep
+    return latest
+
+
+def _cosine_lr(epoch: int, total_epochs: int, lr_max: float, lr_min: float) -> float:
+    if total_epochs <= 1 or lr_min >= lr_max:
+        return lr_max
+    progress = min(max(epoch / (total_epochs - 1), 0.0), 1.0)
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
+
+
+def _scheduled_decisive_fraction(
+    epoch: int,
+    start_frac: float,
+    final_frac: float,
+    anneal_start: int,
+    anneal_end: int,
+) -> float:
+    if anneal_end <= anneal_start or epoch < anneal_start:
+        return start_frac
+    if epoch >= anneal_end:
+        return final_frac
+    t = (epoch - anneal_start) / (anneal_end - anneal_start)
+    return start_frac + t * (final_frac - start_frac)
+
+
 @app.function(image=gpu_image, gpu="L4", cpu=2.0, timeout=1800)
 def train_step_gpu(
     config_dict: dict,
     weights_bytes: bytes,
     opt_state_bytes: Optional[bytes],
     compact_batches: List[Tuple],
+    learning_rate_override: Optional[float] = None,
 ) -> Tuple[bytes, Optional[bytes], Tuple[float, float, float, float], int]:
     """Run mini-batch Adam updates on a short-lived L4 GPU container."""
     _setup_sys_path()
@@ -215,10 +252,12 @@ def train_step_gpu(
     config = ModelConfig(**config_dict)
     model = ChessNet(config)
     _load_weights_bytes(model, weights_bytes)
-    optimizer = optim.Adam(learning_rate=config.learning_rate)
+    lr = learning_rate_override if learning_rate_override is not None else config.learning_rate
+    optimizer = optim.Adam(learning_rate=lr)
     loaded_opt = _load_optimizer_state_bytes(opt_state_bytes)
     if loaded_opt is not None:
         optimizer.state = loaded_opt
+        optimizer.learning_rate = lr
 
     def loss_fn(states, policies, values):
         policy_logits, pred_values = model.forward_logits(states)
@@ -269,7 +308,7 @@ def train_step_gpu(
 @app.function(
     image=cpu_image,
     cpu=2.0,
-    memory=8192,
+    memory=12288,
     volumes={"/checkpoints": volume},
     timeout=86400,
 )
@@ -279,21 +318,28 @@ def train_coordinator(
     games_per_worker: int = 256,
     parallel_games: int = 256,
     simulations: int = 64,
+    simulations_late: int = 0,
+    simulations_step_epoch: int = 0,
     blocks: int = 8,
     filters: int = 128,
     batch_size: int = 512,
     train_steps: int = 150,
     learning_rate: float = 1e-3,
+    min_learning_rate: float = 1e-4,
     replay_buffer_size: int = 200_000,
     decisive_fraction: float = 0.5,
+    decisive_fraction_final: float = 0.0,
+    decisive_anneal_start: int = 0,
+    decisive_anneal_end: int = 0,
     max_moves: int = 300,
-    eval_interval: int = 2,
+    eval_interval: int = 10,
     eval_vs_random_games: int = 20,
     eval_vs_random_sims: int = 64,
-    run_name: str = "pure_selfplay_t4_v2",
+    run_name: str = "pure_selfplay_l4",
     resume_epoch: Optional[int] = None,
+    auto_resume: bool = True,
 ):
-    """CPU-only coordinator: fans out T4 self-play workers and short L4 train steps."""
+    """CPU-only coordinator: fans out L4 self-play workers and short L4 train steps."""
     _setup_sys_path()
     import gc
     from config.model_config import ModelConfig
@@ -302,6 +348,7 @@ def train_coordinator(
 
     ckpt_dir = Path("/checkpoints") / run_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    volume.reload()
 
     logging.basicConfig(
         level=logging.INFO,
@@ -330,11 +377,17 @@ def train_coordinator(
         eval_vs_random_sims=eval_vs_random_sims,
     )
 
-    if resume_epoch is not None:
-        model, state = ChessNet.load_checkpoint(ckpt_dir, resume_epoch)
+    effective_resume = resume_epoch
+    if effective_resume is None and auto_resume:
+        effective_resume = _find_latest_checkpoint_epoch(ckpt_dir)
+        if effective_resume is not None:
+            logger.info("Auto-resuming from latest checkpoint epoch %d in %s", effective_resume, ckpt_dir)
+
+    if effective_resume is not None:
+        model, state = ChessNet.load_checkpoint(ckpt_dir, effective_resume)
         start_epoch = state["completed_epochs"]
         opt_state_bytes = _serialize_optimizer_state(state.get("optimizer_state"))
-        logger.info("Resumed from epoch %d in %s", resume_epoch, ckpt_dir)
+        logger.info("Resumed from epoch %d in %s", effective_resume, ckpt_dir)
     else:
         model = ChessNet(config)
         start_epoch = 0
@@ -382,21 +435,42 @@ def train_coordinator(
     start_wall = time.time()
     for epoch in range(start_epoch, epochs):
         iter_start = time.time()
+        cur_sims = (
+            simulations_late
+            if (simulations_late > 0 and simulations_step_epoch > 0 and epoch >= simulations_step_epoch)
+            else simulations
+        )
+        cur_lr = _cosine_lr(epoch, epochs, learning_rate, min_learning_rate)
+        cur_dec_frac = _scheduled_decisive_fraction(
+            epoch,
+            decisive_fraction,
+            decisive_fraction_final,
+            decisive_anneal_start,
+            decisive_anneal_end,
+        )
+        replay_buffer.decisive_fraction = cur_dec_frac
+        epoch_config_dict = dict(config_dict)
+        epoch_config_dict["n_simulations"] = cur_sims
+        epoch_config_dict["learning_rate"] = cur_lr
+        epoch_config_dict["decisive_fraction"] = cur_dec_frac
+
         logger.info(
-            "=== Epoch %d/%d: launching %d L4 workers x %d games (%d total, sims=%d, max_moves=%d) ===",
+            "=== Epoch %d/%d: launching %d L4 workers x %d games (%d total, sims=%d, lr=%.2e, dec_frac=%.2f, max_moves=%d) ===",
             epoch + 1,
             epochs,
             self_play_workers,
             games_per_worker,
             self_play_workers * games_per_worker,
-            simulations,
+            cur_sims,
+            cur_lr,
+            cur_dec_frac,
             max_moves,
         )
 
         worker_args = [
             (
                 worker_id,
-                config_dict,
+                epoch_config_dict,
                 weights_bytes,
                 games_per_worker,
                 parallel_games,
@@ -449,7 +523,7 @@ def train_coordinator(
         compact_batches = replay_buffer.sample_compact_batches(train_steps, batch_size)
         tr_start = time.time()
         weights_bytes, opt_state_bytes, avg_losses, adam_step = train_step_gpu.remote(
-            config_dict, weights_bytes, opt_state_bytes, compact_batches
+            epoch_config_dict, weights_bytes, opt_state_bytes, compact_batches, cur_lr
         )
         del compact_batches
         tr_elapsed = time.time() - tr_start
@@ -512,19 +586,26 @@ def main(
     games_per_worker: int = 256,
     parallel_games: int = 256,
     simulations: int = 64,
+    simulations_late: int = 0,
+    simulations_step_epoch: int = 0,
     blocks: int = 8,
     filters: int = 128,
     batch_size: int = 512,
     train_steps: int = 150,
     learning_rate: float = 1e-3,
+    min_learning_rate: float = 1e-4,
     replay_buffer_size: int = 200_000,
     decisive_fraction: float = 0.5,
+    decisive_fraction_final: float = 0.0,
+    decisive_anneal_start: int = 0,
+    decisive_anneal_end: int = 0,
     max_moves: int = 300,
-    eval_interval: int = 2,
+    eval_interval: int = 10,
     eval_vs_random_games: int = 20,
     eval_vs_random_sims: int = 64,
-    run_name: str = "pure_selfplay_t4_v2",
+    run_name: str = "pure_selfplay_l4",
     resume_epoch: int = -1,
+    auto_resume: bool = True,
 ):
     train_coordinator.remote(
         epochs=epochs,
@@ -532,17 +613,24 @@ def main(
         games_per_worker=games_per_worker,
         parallel_games=parallel_games,
         simulations=simulations,
+        simulations_late=simulations_late,
+        simulations_step_epoch=simulations_step_epoch,
         blocks=blocks,
         filters=filters,
         batch_size=batch_size,
         train_steps=train_steps,
         learning_rate=learning_rate,
+        min_learning_rate=min_learning_rate,
         replay_buffer_size=replay_buffer_size,
         decisive_fraction=decisive_fraction,
+        decisive_fraction_final=decisive_fraction_final,
+        decisive_anneal_start=decisive_anneal_start,
+        decisive_anneal_end=decisive_anneal_end,
         max_moves=max_moves,
         eval_interval=eval_interval,
         eval_vs_random_games=eval_vs_random_games,
         eval_vs_random_sims=eval_vs_random_sims,
         run_name=run_name,
         resume_epoch=None if resume_epoch < 0 else resume_epoch,
+        auto_resume=auto_resume,
     )

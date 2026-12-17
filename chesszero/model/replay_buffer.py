@@ -144,6 +144,11 @@ class ReplayBuffer:
                 want_dec, want_drw = 0, actual_bs
             elif n_drw == 0:
                 want_dec, want_drw = actual_bs, 0
+            elif self.decisive_fraction <= 0.0:
+                # Uniform proportional sampling across decisive and draw pools
+                frac = n_dec / (n_dec + n_drw)
+                want_dec = int(round(actual_bs * frac))
+                want_drw = actual_bs - want_dec
             else:
                 want_dec = int(round(actual_bs * self.decisive_fraction))
                 want_dec = max(1, min(want_dec, actual_bs - 1))

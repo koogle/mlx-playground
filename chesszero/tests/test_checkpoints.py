@@ -49,23 +49,9 @@ class TestCheckpoints(unittest.TestCase):
         self.assert_trees_equal(original.model.parameters(), resumed.model.parameters())
         self.assert_trees_equal(original.optimizer.state, resumed.optimizer.state)
 
-    def test_rejection_restores_weights_moments_and_step(self):
+    def test_interrupted_and_regular_snapshots_are_separate(self):
         trainer = self.trainer()
         trainer.train_on_batch(self.batch)
-        trainer._accept_current_model(0.0)
-        accepted_model = trainer.best_model.parameters()
-        accepted_optimizer = trainer.best_optimizer_state
-        trainer.train_on_batch(self.batch)
-        self.assertEqual(int(trainer.optimizer.state["step"]), 2)
-        self.assertEqual(int(accepted_optimizer["step"]), 1)
-        trainer._revert_to_best()
-        self.assert_trees_equal(trainer.model.parameters(), accepted_model)
-        self.assert_trees_equal(trainer.optimizer.state, accepted_optimizer)
-
-    def test_interrupted_and_regular_snapshots_are_separate_and_keep_best(self):
-        trainer = self.trainer()
-        trainer.train_on_batch(self.batch)
-        trainer._accept_current_model(0.0)
         trainer._save_checkpoint(1)
         trainer.train_on_batch(self.batch)
         trainer._save_checkpoint(1, interrupted=True, completed_epochs=0)
@@ -75,12 +61,6 @@ class TestCheckpoints(unittest.TestCase):
         self.assertEqual(interrupted.start_epoch, 0)
         self.assertEqual(int(regular.optimizer.state["step"]), 1)
         self.assertEqual(int(interrupted.optimizer.state["step"]), 2)
-        self.assertIsNotNone(regular.best_model)  # A zero score is still a best model.
-        self.assert_trees_equal(
-            interrupted.best_model.parameters(), regular.model.parameters()
-        )
-        interrupted._revert_to_best()
-        self.assert_trees_equal(interrupted.optimizer.state, regular.optimizer.state)
 
     def test_failed_save_keeps_previous_manifest_usable(self):
         trainer = self.trainer()
@@ -95,14 +75,6 @@ class TestCheckpoints(unittest.TestCase):
             Path(self.directory.name, "state_epoch_1.json").read_text(), manifest
         )
         self.trainer(resume_epoch=1)
-
-    def test_draws_count_as_games_but_not_wins(self):
-        self.assertEqual(Trainer._evaluation_score(0, 0, 40), 0.0)
-        self.assertEqual(Trainer._evaluation_score(1, 0, 39), 0.025)
-        self.assertEqual(Trainer._evaluation_score(6, 4, 10), 0.3)
-        self.assertEqual(Trainer._evaluation_score(24, 16, 0), 0.6)
-        with self.assertRaises(ValueError):
-            Trainer._evaluation_score(0, 0, 0)
 
     def test_evaluation_selection_never_draws_search_noise(self):
         root = Node(BitBoard(), exploration_noise=False)

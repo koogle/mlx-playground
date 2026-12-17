@@ -1,0 +1,538 @@
+"""Lockstep batched multi-game MCTS for high-throughput GPU self-play and evaluation.
+
+Each concurrent game maintains its own exact sequential MCTS tree (zero virtual-loss
+distortion), while pending neural-network leaf evaluations across all active games are
+stacked into a single batched forward pass on the GPU.
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import mlx.core as mx
+import numpy as np
+
+from chess_engine.game import ChessGame
+from config.model_config import ModelConfig
+from model.mcts import GameSearchCache, MCTS, Node
+from model.move_encoding import encode_move
+
+try:
+    from model.fast_board import FastChessGame as _SelfPlayGame
+except ImportError:
+    _SelfPlayGame = ChessGame
+
+
+def _select_random_move(board):
+    if hasattr(board, "get_all_valid_moves_list"):
+        valid_moves = board.get_all_valid_moves_list()
+        return random.choice(valid_moves) if valid_moves else None
+    current_color = board.get_current_turn()
+    valid_moves = [
+        (pos, move)
+        for pos, _ in board.get_all_pieces(current_color)
+        for move in board.get_valid_moves(pos)
+    ]
+    return random.choice(valid_moves) if valid_moves else None
+
+
+@dataclass
+class CompactGameRecord:
+    """Memory-efficient self-play game record (sparse policies, float32 states)."""
+
+    states: np.ndarray  # shape [T, 19, 8, 8], float32
+    policy_indices: List[np.ndarray]  # length T, int32 arrays of visited move indices
+    policy_probs: List[np.ndarray]  # length T, float32 arrays of visit proportions
+    white_result: float  # +1.0, -1.0, or 0.0
+    n_moves: int
+    terminated_by_cap: bool = False
+
+
+@dataclass
+class _ActiveGame:
+    game_id: int
+    game: ChessGame
+    mcts: MCTS
+    cache: GameSearchCache
+    states: List[np.ndarray] = field(default_factory=list)
+    policy_indices: List[np.ndarray] = field(default_factory=list)
+    policy_probs: List[np.ndarray] = field(default_factory=list)
+    sims_done: int = 0
+    root_priors: Optional[np.ndarray] = None
+
+
+def _extract_sparse_policy(root: Node) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (move_indices, probs) from MCTS root visit counts."""
+    indices = []
+    counts = []
+    for move, child in root.children.items():
+        if child.visit_count > 0:
+            indices.append(encode_move(*move))
+            counts.append(child.visit_count)
+    if not counts:
+        # Fallback to uniform over legal moves if no visits occurred (e.g., single legal move)
+        for move in root.children.keys():
+            indices.append(encode_move(*move))
+            counts.append(1.0)
+    idx_arr = np.asarray(indices, dtype=np.int32)
+    prob_arr = np.asarray(counts, dtype=np.float32)
+    total = float(prob_arr.sum())
+    if total > 0:
+        prob_arr /= total
+    return idx_arr, prob_arr
+
+
+def _init_root_if_needed(slot: _ActiveGame) -> Optional[Tuple[_ActiveGame, Node, None]]:
+    """Ensure the game's MCTS root matches the current board.
+
+    Returns a pending-eval tuple if the root needs neural-network expansion.
+    """
+    mcts = slot.mcts
+    board = slot.game.board
+    mcts.cache.bind(mcts.model, mcts.model_version)
+    if (
+        mcts.root_node is None
+        or mcts._root_model_version != mcts.cache.model_version
+        or not mcts._same_position(mcts.root_node.board, board)
+    ):
+        mcts.root_node = Node(
+            mcts._get_root_board(board),
+            exploration_noise=mcts.exploration_noise,
+            board_factory=mcts._get_child_board,
+        )
+        mcts._root_model_version = mcts.cache.model_version
+        slot.root_priors = None
+
+    if not mcts.root_node.is_expanded:
+        inputs = np.asarray(mcts.root_node.board.state, dtype=np.float32)
+        key = (mcts.cache.model_version, inputs.shape, inputs.tobytes())
+        if key in mcts._evaluation_cache:
+            policy, value = mcts._evaluation_cache[key]
+            mcts._expand_node(mcts.root_node, policy, value)
+            slot.root_priors = mcts._root_search_priors(mcts.root_node)
+            return None
+        return (slot, mcts.root_node, None)
+
+    if slot.root_priors is None:
+        slot.root_priors = mcts._root_search_priors(mcts.root_node)
+    return None
+
+
+def _step_simulation_until_leaf(
+    slot: _ActiveGame, n_simulations: int
+) -> Optional[Tuple[_ActiveGame, Node, List[Node]]]:
+    """Run cached/terminal simulations until one uncached leaf is needed or budget is done."""
+    mcts = slot.mcts
+    root = mcts.root_node
+    if root is None or not root.children:
+        slot.sims_done = n_simulations
+        return None
+
+    # Single legal move does not need search
+    if len(root.children) == 1:
+        slot.sims_done = n_simulations
+        return None
+
+    while slot.sims_done < n_simulations:
+        if slot.sims_done >= 70 and mcts.should_stop(root):
+            slot.sims_done = n_simulations
+            return None
+
+        node = root
+        path = [node]
+        visited = set()
+
+        while True:
+            board_hash = node.board.get_hash()
+            if board_hash in visited:
+                mcts.backup(path, 0.0, value_player=node.board.get_current_turn())
+                slot.sims_done += 1
+                break
+            visited.add(board_hash)
+
+            if node.board.is_game_over():
+                value = node.board.get_game_result()
+                if value is None:
+                    raise ValueError("Terminal board has no game result")
+                mcts.backup(path, value, value_player=node.board.get_current_turn())
+                slot.sims_done += 1
+                break
+
+            if not node.is_expanded:
+                inputs = np.asarray(node.board.state, dtype=np.float32)
+                key = (mcts.cache.model_version, inputs.shape, inputs.tobytes())
+                if key in mcts._evaluation_cache:
+                    policy, value = mcts._evaluation_cache[key]
+                    mcts._expand_node(node, policy, value)
+                    mcts.backup(
+                        path,
+                        node.evaluation,
+                        value_player=node.board.get_current_turn(),
+                    )
+                    slot.sims_done += 1
+                    break
+                return (slot, node, path)
+
+            if len(path) - 1 >= 50 or not node.children:
+                mcts.backup(
+                    path,
+                    node.evaluation,
+                    value_player=node.board.get_current_turn(),
+                )
+                slot.sims_done += 1
+                break
+
+            _, node = node.select_child(
+                mcts.config.c_puct, slot.root_priors if node is root else None
+            )
+            path.append(node)
+
+    return None
+
+
+def _evaluate_pending_batch(
+    model, pending: List[Tuple[_ActiveGame, Node, Optional[List[Node]]]]
+) -> int:
+    """Evaluate all pending leaves in a single deduplicated GPU forward pass."""
+    if not pending:
+        return 0
+
+    unique_inputs: List[np.ndarray] = []
+    key_to_idx: Dict[bytes, int] = {}
+    item_keys: List[Tuple[int, bytes, Tuple[int, ...]]] = []
+
+    for _, node, _ in pending:
+        arr = np.asarray(node.board.state, dtype=np.float32)
+        raw = arr.tobytes()
+        idx = key_to_idx.get(raw)
+        if idx is None:
+            idx = len(unique_inputs)
+            key_to_idx[raw] = idx
+            unique_inputs.append(arr)
+        item_keys.append((idx, raw, arr.shape))
+
+    batch_np = np.stack(unique_inputs, axis=0)
+    policies_mx, values_mx = model(mx.array(batch_np))
+    mx.eval(policies_mx, values_mx)
+
+    policies_np = np.array(policies_mx)
+    values_np = np.array(values_mx).reshape(-1)
+
+    for (slot, node, path), (idx, raw, shape) in zip(pending, item_keys):
+        policy = policies_np[idx].copy()
+        policy.flags.writeable = False
+        value = float(values_np[idx])
+
+        cache_key = (slot.mcts.cache.model_version, shape, raw)
+        slot.mcts._evaluation_cache[cache_key] = (policy, value)
+        slot.mcts._expand_node(node, policy, value)
+
+        if path is None:
+            slot.root_priors = slot.mcts._root_search_priors(node)
+        else:
+            slot.mcts.backup(
+                path,
+                node.evaluation,
+                value_player=node.board.get_current_turn(),
+            )
+            slot.sims_done += 1
+
+    return len(unique_inputs)
+
+
+def generate_games_batched(
+    model,
+    config: ModelConfig,
+    n_games: Optional[int] = None,
+    parallel_games: Optional[int] = None,
+    max_moves: Optional[int] = None,
+) -> Tuple[List[CompactGameRecord], Dict[str, float]]:
+    """Play n_games in parallel using lockstep batched GPU inference."""
+    logger = logging.getLogger(__name__)
+    total_games = n_games if n_games is not None else config.n_games_per_iteration
+    concurrency = min(
+        total_games,
+        parallel_games if parallel_games is not None else config.parallel_games,
+    )
+    move_cap = max_moves if max_moves is not None else config.max_game_moves
+    n_simulations = config.n_simulations
+
+    was_training = getattr(model, "training", False)
+    model.eval()
+
+    start_time = time.time()
+    next_game_id = 0
+    active: List[_ActiveGame] = []
+    completed: List[CompactGameRecord] = []
+    nn_batches = 0
+    nn_evals = 0
+
+    def spawn_game() -> _ActiveGame:
+        nonlocal next_game_id
+        gid = next_game_id
+        next_game_id += 1
+        cache = GameSearchCache(model)
+        mcts = MCTS(model, config, cache=cache, exploration_noise=True)
+        return _ActiveGame(game_id=gid, game=_SelfPlayGame(), mcts=mcts, cache=cache)
+
+    try:
+        for _ in range(concurrency):
+            active.append(spawn_game())
+
+        while active:
+            pending: List[Tuple[_ActiveGame, Node, Optional[List[Node]]]] = []
+
+            for slot in active:
+                root_req = _init_root_if_needed(slot)
+                if root_req is not None:
+                    pending.append(root_req)
+                    continue
+                leaf_req = _step_simulation_until_leaf(slot, n_simulations)
+                if leaf_req is not None:
+                    pending.append(leaf_req)
+
+            if pending:
+                nn_evals += _evaluate_pending_batch(model, pending)
+                nn_batches += 1
+
+            # Advance moves for games that completed their simulation budget
+            still_active: List[_ActiveGame] = []
+            for slot in active:
+                if slot.mcts.root_node is None or not slot.mcts.root_node.is_expanded:
+                    still_active.append(slot)
+                    continue
+                if slot.sims_done < n_simulations:
+                    still_active.append(slot)
+                    continue
+
+                root = slot.mcts.root_node
+                if not root.children:
+                    # Terminal position reached without move
+                    white_result = slot.game.board.get_game_result(perspective_color=0)
+                    if white_result is None:
+                        white_result = 0.0
+                    completed.append(
+                        CompactGameRecord(
+                            states=np.stack(slot.states, axis=0)
+                            if slot.states
+                            else np.zeros((0, 19, 8, 8), dtype=np.float32),
+                            policy_indices=slot.policy_indices,
+                            policy_probs=slot.policy_probs,
+                            white_result=float(white_result),
+                            n_moves=len(slot.states),
+                        )
+                    )
+                    slot.cache.clear()
+                    if next_game_id < total_games:
+                        still_active.append(spawn_game())
+                    continue
+
+                temperature = (
+                    config.temperature
+                    if len(slot.states) < config.temp_decay_steps
+                    else config.temp_final
+                )
+                move = slot.mcts._select_move_with_temperature(root, temperature)
+                idx_arr, prob_arr = _extract_sparse_policy(root)
+                slot.states.append(np.asarray(slot.game.board.state, dtype=np.float32).copy())
+                slot.policy_indices.append(idx_arr)
+                slot.policy_probs.append(prob_arr)
+
+                if not slot.game.make_move(move[0], move[1]):
+                    raise RuntimeError(f"Batched MCTS returned illegal move {move}")
+
+                slot.mcts.advance_root(move, slot.game.board)
+                slot.sims_done = 0
+                slot.root_priors = None
+
+                hit_cap = move_cap > 0 and len(slot.states) >= move_cap
+                if slot.game.board.is_game_over() or hit_cap:
+                    white_result = slot.game.board.get_game_result(perspective_color=0)
+                    if white_result is None:
+                        white_result = 0.0
+                    completed.append(
+                        CompactGameRecord(
+                            states=np.stack(slot.states, axis=0),
+                            policy_indices=slot.policy_indices,
+                            policy_probs=slot.policy_probs,
+                            white_result=float(white_result),
+                            n_moves=len(slot.states),
+                            terminated_by_cap=hit_cap and not slot.game.board.is_game_over(),
+                        )
+                    )
+                    slot.cache.clear()
+                    if next_game_id < total_games:
+                        still_active.append(spawn_game())
+                else:
+                    still_active.append(slot)
+
+            active = still_active
+    finally:
+        model.train(was_training)
+
+    elapsed = max(time.time() - start_time, 1e-6)
+    white_wins = sum(1 for g in completed if g.white_result > 0)
+    black_wins = sum(1 for g in completed if g.white_result < 0)
+    draws = sum(1 for g in completed if g.white_result == 0)
+    capped = sum(1 for g in completed if g.terminated_by_cap)
+    total_positions = sum(g.n_moves for g in completed)
+
+    stats = {
+        "n_games": len(completed),
+        "white_wins": white_wins,
+        "black_wins": black_wins,
+        "draws": draws,
+        "capped_draws": capped,
+        "decisive_rate": (white_wins + black_wins) / max(len(completed), 1),
+        "total_positions": total_positions,
+        "avg_moves": total_positions / max(len(completed), 1),
+        "elapsed_s": elapsed,
+        "games_per_min": len(completed) / elapsed * 60.0,
+        "positions_per_sec": total_positions / elapsed,
+        "nn_batches": nn_batches,
+        "avg_batch_size": nn_evals / max(nn_batches, 1),
+    }
+    logger.info(
+        "Batched self-play: %d games in %.1fs (%.1f games/min, %.1f pos/s, avg batch=%.1f) | "
+        "W/D/B: %d/%d/%d (decisive=%.1f%%, avg_moves=%.1f, capped=%d)",
+        stats["n_games"],
+        stats["elapsed_s"],
+        stats["games_per_min"],
+        stats["positions_per_sec"],
+        stats["avg_batch_size"],
+        white_wins,
+        draws,
+        black_wins,
+        stats["decisive_rate"] * 100.0,
+        stats["avg_moves"],
+        capped,
+    )
+    return completed, stats
+
+
+def evaluate_vs_random_batched(
+    model,
+    config: ModelConfig,
+    n_games: int = 20,
+    n_simulations: int = 64,
+    max_moves: int = 200,
+) -> Dict[str, float]:
+    """Evaluate the model against RandomPlayer using batched MCTS inference."""
+    eval_config = ModelConfig(**vars(config))
+    eval_config.n_simulations = n_simulations
+
+    was_training = getattr(model, "training", False)
+    model.eval()
+
+    # Half games as White (0), half as Black (1)
+    colors = [0] * (n_games // 2) + [1] * (n_games - n_games // 2)
+    active: List[Tuple[_ActiveGame, int]] = []
+    for gid, color in enumerate(colors):
+        cache = GameSearchCache(model)
+        mcts = MCTS(model, eval_config, cache=cache, exploration_noise=False)
+        slot = _ActiveGame(game_id=gid, game=_SelfPlayGame(), mcts=mcts, cache=cache)
+        active.append((slot, color))
+
+    wins = 0
+    losses = 0
+    draws = 0
+    total_moves = 0
+
+    try:
+        while active:
+            # First let RandomPlayer make any moves where it's RandomPlayer's turn
+            next_active: List[Tuple[_ActiveGame, int]] = []
+            for slot, model_color in active:
+                while (
+                    not slot.game.board.is_game_over()
+                    and slot.game.board.get_current_turn() != model_color
+                    and (max_moves <= 0 or len(slot.states) < max_moves)
+                ):
+                    move = _select_random_move(slot.game.board)
+                    if move is None:
+                        break
+                    slot.game.make_move(move[0], move[1])
+                    slot.mcts.advance_root(move, slot.game.board)
+                    slot.states.append(None)  # move counter only
+
+                hit_cap = max_moves > 0 and len(slot.states) >= max_moves
+                if slot.game.board.is_game_over() or hit_cap:
+                    res = slot.game.board.get_game_result(perspective_color=model_color)
+                    if res is None or res == 0:
+                        draws += 1
+                    elif res > 0:
+                        wins += 1
+                    else:
+                        losses += 1
+                    total_moves += len(slot.states)
+                    slot.cache.clear()
+                else:
+                    next_active.append((slot, model_color))
+            active = next_active
+            if not active:
+                break
+
+            # Now step MCTS for all games where it's the model's turn
+            pending: List[Tuple[_ActiveGame, Node, Optional[List[Node]]]] = []
+            for slot, _ in active:
+                root_req = _init_root_if_needed(slot)
+                if root_req is not None:
+                    pending.append(root_req)
+                    continue
+                leaf_req = _step_simulation_until_leaf(slot, n_simulations)
+                if leaf_req is not None:
+                    pending.append(leaf_req)
+
+            if pending:
+                _evaluate_pending_batch(model, pending)
+
+            remaining: List[Tuple[_ActiveGame, int]] = []
+            for slot, model_color in active:
+                if (
+                    slot.mcts.root_node is None
+                    or not slot.mcts.root_node.is_expanded
+                    or slot.sims_done < n_simulations
+                ):
+                    remaining.append((slot, model_color))
+                    continue
+
+                root = slot.mcts.root_node
+                had_children = bool(root.children)
+                if had_children:
+                    move = slot.mcts._select_move_with_temperature(root, temperature=0.0)
+                    slot.game.make_move(move[0], move[1])
+                    slot.mcts.advance_root(move, slot.game.board)
+                    slot.states.append(None)
+                slot.sims_done = 0
+                slot.root_priors = None
+
+                hit_cap = max_moves > 0 and len(slot.states) >= max_moves
+                if slot.game.board.is_game_over() or hit_cap or not had_children:
+                    res = slot.game.board.get_game_result(perspective_color=model_color)
+                    if res is None or res == 0:
+                        draws += 1
+                    elif res > 0:
+                        wins += 1
+                    else:
+                        losses += 1
+                    total_moves += len(slot.states)
+                    slot.cache.clear()
+                else:
+                    remaining.append((slot, model_color))
+            active = remaining
+    finally:
+        model.train(was_training)
+
+    total = max(wins + losses + draws, 1)
+    return {
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "win_rate": wins / total,
+        "score": (wins + 0.5 * draws) / total,
+        "avg_moves": total_moves / total,
+    }

@@ -267,6 +267,8 @@ class MCTS:
 
     @staticmethod
     def _board_key(board):
+        if hasattr(board, "board_key"):
+            return board.board_key()
         if isinstance(board, BitBoard):
             return (
                 board.get_hash(),
@@ -294,7 +296,9 @@ class MCTS:
             child = board.copy()
             self._attach_rule_caches(child)
             if not child.make_move(source, target):
-                raise ValueError("Cannot cache a board produced by an illegal move")
+                raise ValueError(
+                    f"Cannot cache a board produced by an illegal move: {source} -> {target}"
+                )
             if isinstance(child, BitBoard):
                 child.freeze()
             self._board_cache[key] = child
@@ -302,7 +306,9 @@ class MCTS:
             return child
         child = self._board_cache[key]
         return (
-            child._with_search_history(board) if isinstance(child, BitBoard) else child
+            child._with_search_history(board)
+            if hasattr(child, "_with_search_history")
+            else child
         )
 
     def _get_board_state(self, board):
@@ -318,11 +324,14 @@ class MCTS:
         """Reuse an immutable expansion skeleton, without Node objects or priors."""
         key = self._board_key(board)
         if key not in self._move_list_cache:
-            self._move_list_cache[key] = tuple(
-                (source, target)
-                for source, targets in self._get_all_valid_moves(board).items()
-                for target in targets
-            )
+            if hasattr(board, "get_all_valid_moves_list"):
+                self._move_list_cache[key] = board.get_all_valid_moves_list()
+            else:
+                self._move_list_cache[key] = tuple(
+                    (source, target)
+                    for source, targets in self._get_all_valid_moves(board).items()
+                    for target in targets
+                )
         return self._move_list_cache[key]
 
     def _evaluate_board(self, board):

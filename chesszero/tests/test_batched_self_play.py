@@ -118,6 +118,12 @@ class TestBatchedSelfPlayAndReplay(unittest.TestCase):
         self.assertEqual(len(compact), 2)
         self.assertEqual(int(np.sum(compact[0][3] != 0.0)), 5)
 
+        # Annealing decisive_fraction to 0.0 switches compact batches to proportional uniform sampling
+        buf.add_games([dec_rec] * 9)  # now 20 decisive, 20 draws (50/50)
+        buf.decisive_fraction = 0.0
+        compact_unif = buf.sample_compact_batches(1, 20)
+        self.assertEqual(int(np.sum(compact_unif[0][3] != 0.0)), 10)
+
     def test_end_to_end_batched_trainer_and_random_eval(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             trainer = Trainer(self.config, checkpoint_dir=tmpdir)

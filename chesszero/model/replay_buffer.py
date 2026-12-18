@@ -124,6 +124,47 @@ class ReplayBuffer:
             [pool.values[i] for i in indices],
         )
 
+    def _sample_lists(
+        self, actual_bs: int, rng: np.random.Generator | None
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray], List[float]]:
+        if self._unified is not None:
+            return self._sample_from_pool(self._unified, actual_bs, rng)
+
+        n_dec = len(self._decisive)
+        n_drw = len(self._draws)
+        if n_dec == 0:
+            want_dec, want_drw = 0, actual_bs
+        elif n_drw == 0:
+            want_dec, want_drw = actual_bs, 0
+        elif self.decisive_fraction <= 0.0:
+            # Uniform proportional sampling across decisive and draw pools
+            frac = n_dec / (n_dec + n_drw)
+            want_dec = int(round(actual_bs * frac))
+            want_drw = actual_bs - want_dec
+        else:
+            want_dec = int(round(actual_bs * self.decisive_fraction))
+            want_dec = max(1, min(want_dec, actual_bs - 1))
+            want_drw = actual_bs - want_dec
+
+        s1, pi1, pp1, v1 = self._sample_from_pool(self._decisive, want_dec, rng)
+        s2, pi2, pp2, v2 = self._sample_from_pool(self._draws, want_drw, rng)
+        s_list = s1 + s2
+        pi_list = pi1 + pi2
+        pp_list = pp1 + pp2
+        v_list = v1 + v2
+
+        perm = (
+            np.random.permutation(len(s_list))
+            if rng is None
+            else rng.permutation(len(s_list))
+        )
+        return (
+            [s_list[i] for i in perm],
+            [pi_list[i] for i in perm],
+            [pp_list[i] for i in perm],
+            [v_list[i] for i in perm],
+        )
+
     def sample_numpy_batch(
         self, batch_size: int, rng: np.random.Generator | None = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -132,45 +173,7 @@ class ReplayBuffer:
         if n == 0:
             raise ValueError("Cannot sample from an empty ReplayBuffer")
         actual_bs = min(batch_size, n)
-
-        if self._unified is not None:
-            s_list, pi_list, pp_list, v_list = self._sample_from_pool(
-                self._unified, actual_bs, rng
-            )
-        else:
-            n_dec = len(self._decisive)
-            n_drw = len(self._draws)
-            if n_dec == 0:
-                want_dec, want_drw = 0, actual_bs
-            elif n_drw == 0:
-                want_dec, want_drw = actual_bs, 0
-            elif self.decisive_fraction <= 0.0:
-                # Uniform proportional sampling across decisive and draw pools
-                frac = n_dec / (n_dec + n_drw)
-                want_dec = int(round(actual_bs * frac))
-                want_drw = actual_bs - want_dec
-            else:
-                want_dec = int(round(actual_bs * self.decisive_fraction))
-                want_dec = max(1, min(want_dec, actual_bs - 1))
-                want_drw = actual_bs - want_dec
-
-            s1, pi1, pp1, v1 = self._sample_from_pool(self._decisive, want_dec, rng)
-            s2, pi2, pp2, v2 = self._sample_from_pool(self._draws, want_drw, rng)
-            s_list = s1 + s2
-            pi_list = pi1 + pi2
-            pp_list = pp1 + pp2
-            v_list = v1 + v2
-
-            # Shuffle combined decisive + draw samples
-            perm = (
-                np.random.permutation(len(s_list))
-                if rng is None
-                else rng.permutation(len(s_list))
-            )
-            s_list = [s_list[i] for i in perm]
-            pi_list = [pi_list[i] for i in perm]
-            pp_list = [pp_list[i] for i in perm]
-            v_list = [v_list[i] for i in perm]
+        s_list, pi_list, pp_list, v_list = self._sample_lists(actual_bs, rng)
 
         bs = len(s_list)
         states = np.stack(s_list, axis=0).astype(np.float32, copy=False)
@@ -198,37 +201,7 @@ class ReplayBuffer:
         actual_bs = min(batch_size, n)
         out = []
         for _ in range(n_steps):
-            if self._unified is not None:
-                s_list, pi_list, pp_list, v_list = self._sample_from_pool(
-                    self._unified, actual_bs, rng
-                )
-            else:
-                n_dec = len(self._decisive)
-                n_drw = len(self._draws)
-                if n_dec == 0:
-                    want_dec, want_drw = 0, actual_bs
-                elif n_drw == 0:
-                    want_dec, want_drw = actual_bs, 0
-                else:
-                    want_dec = int(round(actual_bs * self.decisive_fraction))
-                    want_dec = max(1, min(want_dec, actual_bs - 1))
-                    want_drw = actual_bs - want_dec
-                s1, pi1, pp1, v1 = self._sample_from_pool(self._decisive, want_dec, rng)
-                s2, pi2, pp2, v2 = self._sample_from_pool(self._draws, want_drw, rng)
-                s_list = s1 + s2
-                pi_list = pi1 + pi2
-                pp_list = pp1 + pp2
-                v_list = v1 + v2
-                perm = (
-                    np.random.permutation(len(s_list))
-                    if rng is None
-                    else rng.permutation(len(s_list))
-                )
-                s_list = [s_list[i] for i in perm]
-                pi_list = [pi_list[i] for i in perm]
-                pp_list = [pp_list[i] for i in perm]
-                v_list = [v_list[i] for i in perm]
-
+            s_list, pi_list, pp_list, v_list = self._sample_lists(actual_bs, rng)
             states = np.stack(s_list, axis=0).astype(np.float16, copy=False)
             values = np.asarray(v_list, dtype=np.float32)
             out.append((states, pi_list, pp_list, values))

@@ -336,6 +336,7 @@ def train_coordinator(
     eval_vs_random_games: int = 20,
     eval_vs_random_sims: int = 64,
     run_name: str = "pure_selfplay_l4",
+    resume_run_name: str = "",
     resume_epoch: Optional[int] = None,
     auto_resume: bool = True,
 ):
@@ -378,16 +379,21 @@ def train_coordinator(
     )
 
     effective_resume = resume_epoch
-    if effective_resume is None and auto_resume:
-        effective_resume = _find_latest_checkpoint_epoch(ckpt_dir)
-        if effective_resume is not None:
+    resume_dir = ckpt_dir
+    if auto_resume:
+        latest_in_run = _find_latest_checkpoint_epoch(ckpt_dir)
+        if latest_in_run is not None:
+            effective_resume = latest_in_run
+            resume_dir = ckpt_dir
             logger.info("Auto-resuming from latest checkpoint epoch %d in %s", effective_resume, ckpt_dir)
+    if effective_resume is not None and resume_run_name and resume_dir == ckpt_dir and not (ckpt_dir / f"state_epoch_{effective_resume}.json").exists():
+        resume_dir = Path("/checkpoints") / resume_run_name
 
     if effective_resume is not None:
-        model, state = ChessNet.load_checkpoint(ckpt_dir, effective_resume)
+        model, state = ChessNet.load_checkpoint(resume_dir, effective_resume)
         start_epoch = state["completed_epochs"]
         opt_state_bytes = _serialize_optimizer_state(state.get("optimizer_state"))
-        logger.info("Resumed from epoch %d in %s", effective_resume, ckpt_dir)
+        logger.info("Resumed from epoch %d in %s", effective_resume, resume_dir)
     else:
         model = ChessNet(config)
         start_epoch = 0
@@ -604,6 +610,7 @@ def main(
     eval_vs_random_games: int = 20,
     eval_vs_random_sims: int = 64,
     run_name: str = "pure_selfplay_l4",
+    resume_run_name: str = "",
     resume_epoch: int = -1,
     auto_resume: bool = True,
 ):
@@ -631,6 +638,7 @@ def main(
         eval_vs_random_games=eval_vs_random_games,
         eval_vs_random_sims=eval_vs_random_sims,
         run_name=run_name,
+        resume_run_name=resume_run_name,
         resume_epoch=None if resume_epoch < 0 else resume_epoch,
         auto_resume=auto_resume,
     )

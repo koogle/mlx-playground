@@ -130,7 +130,13 @@ def _load_optimizer_state_bytes(opt_bytes: Optional[bytes]) -> Optional[dict]:
         return tree_unflatten(list(mx.load(str(path)).items()))
 
 
-@app.function(image=gpu_image, gpu="L4", cpu=4.0, timeout=3600)
+@app.function(
+    image=gpu_image,
+    gpu="L4",
+    cpu=4.0,
+    timeout=3600,
+    retries=modal.Retries(max_retries=3, initial_delay=5.0),
+)
 def run_self_play_worker(
     worker_id: int,
     config_dict: dict,
@@ -169,7 +175,13 @@ def run_self_play_worker(
     return games, stats
 
 
-@app.function(image=gpu_image, gpu="L4", cpu=4.0, timeout=1800)
+@app.function(
+    image=gpu_image,
+    gpu="L4",
+    cpu=4.0,
+    timeout=1800,
+    retries=modal.Retries(max_retries=3, initial_delay=5.0),
+)
 def eval_vs_random_gpu(
     config_dict: dict,
     weights_bytes: bytes,
@@ -230,7 +242,13 @@ def _scheduled_decisive_fraction(
     return start_frac + t * (final_frac - start_frac)
 
 
-@app.function(image=gpu_image, gpu="L4", cpu=2.0, timeout=1800)
+@app.function(
+    image=gpu_image,
+    gpu="L4",
+    cpu=2.0,
+    timeout=1800,
+    retries=modal.Retries(max_retries=3, initial_delay=5.0),
+)
 def train_step_gpu(
     config_dict: dict,
     weights_bytes: bytes,
